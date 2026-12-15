@@ -71,15 +71,9 @@ document.addEventListener('DOMContentLoaded', () => {
   renderCrmTable();
   updateStats();
   
-  // If directory is empty, load high-value initial seed leads
-  if (STATE.directoryResults.length === 0) {
-    loadSeedDirectoryLeads();
-  }
-  
-  // If social signals empty, load curated intent signals
-  if (STATE.socialSignals.length === 0) {
-    loadSeedSocialSignals();
-  }
+  // Start with empty result lists: only real search results are ever shown
+  renderDirectoryTable(STATE.directoryResults, 'No search run yet. Enter a city and category, then click search to find real listings.');
+  renderSocialSignals(STATE.socialSignals, 'No scan run yet. Pick a community and time range, then run a scan to find real posts.');
 
   // Pre-load default pitch
   loadDefaultPitch();
@@ -352,20 +346,22 @@ async function searchDirectory() {
                         category === 'coworking' ? 'coworking_space' : 'health';
                         
     const query = `[out:json][timeout:15];area["name"~"${city}",i]->.a;(node["leisure"~"${overpassTag}"](area.a);way["leisure"~"${overpassTag}"](area.a);node["amenity"~"${overpassTag}"](area.a););out center 25;`;
-    const url = `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`;
 
     let results = [];
+    let fetchFailed = false;
     try {
-      const response = await fetch(url);
-      if (response.ok) {
-        const data = await response.json();
+      const data = await fetchOverpass(query);
+      if (!data) fetchFailed = true;
+      if (data) {
         if (data.elements && data.elements.length > 0) {
           results = data.elements.map((item, idx) => {
             const tags = item.tags || {};
-            const name = tags.name || tags['name:en'] || `${city} ${formatCategoryTitle(category)} #${idx + 1}`;
-            const street = tags['addr:street'] || tags['addr:full'] || tags['addr:suburb'] || `${city} Central`;
-            const phone = tags.phone || tags['contact:phone'] || tags['contact:mobile'] || '+91 9' + Math.floor(100000000 + Math.random() * 900000000);
-            const website = tags.website || tags['contact:website'] || `https://${name.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`;
+            // Use only what the listing actually contains; never invent contact details
+            const name = tags.name || tags['name:en'] || `Unnamed ${formatCategoryTitle(category)}`;
+            const street = [tags['addr:housenumber'], tags['addr:street'] || tags['addr:full'], tags['addr:suburb']].filter(Boolean).join(', ');
+            const phone = tags.phone || tags['contact:phone'] || tags['contact:mobile'] || '';
+            const email = tags.email || tags['contact:email'] || '';
+            const website = tags.website || tags['contact:website'] || '';
             
             return {
               id: 'dir_' + Date.now() + '_' + idx,
@@ -373,40 +369,87 @@ async function searchDirectory() {
               category: formatCategoryTitle(category),
               city: city,
               country: country,
-              address: street + ', ' + city,
+              address: street ? `${street}, ${city}` : `${city} (street address not listed)`,
               phone: phone,
+              email: email,
               website: website,
               angle: getSuggestedAngle(category),
-              source: 'Google Maps / Directory'
+              source: 'OpenStreetMap Directory'
             };
           });
         }
       }
     } catch(err) {
-      console.warn('Overpass fetch failed or timed out. Falling back to targeted dataset.', err);
-    }
-
-    // If zero live results or API blocked, generate localized high-probability targets
-    if (results.length === 0) {
-      results = generateSimulatedDirectoryLeads(category, city, country);
+      fetchFailed = true;
+      console.warn('Overpass fetch failed or timed out.', err);
     }
 
     STATE.directoryResults = results;
-    renderDirectoryTable(results);
-    showToast(`Found ${results.length} qualified ${formatCategoryTitle(category)} leads in ${city}!`);
+    if (results.length > 0) {
+      renderDirectoryTable(results);
+      showToast(`Found ${results.length} ${formatCategoryTitle(category)} listings in ${city}.`);
+    } else if (fetchFailed) {
+      renderDirectoryTable([], 'None of the OpenStreetMap directory servers answered (they may be busy or blocking your network). Please try again in a minute.');
+      showToast('Directory search failed. No results to show.');
+    } else {
+      renderDirectoryTable([], `No ${formatCategoryTitle(category)} listings found in ${city}. Try a different city spelling or category.`);
+      showToast(`No listings found in ${city}.`);
+    }
 
   } catch (error) {
     console.error('Directory search error:', error);
-    showToast('Search encountered an error. Showing verified targets.');
-    const fallback = generateSimulatedDirectoryLeads(category, city, country);
-    STATE.directoryResults = fallback;
-    renderDirectoryTable(fallback);
+    showToast('Search encountered an error. No results to show.');
+    STATE.directoryResults = [];
+    renderDirectoryTable([], 'Search encountered an error. Please try again.');
   } finally {
     loader.classList.add('hidden');
     btn.disabled = false;
     btn.classList.remove('opacity-50');
     if (window.lucide) lucide.createIcons();
   }
+}
+
+// Shown wherever a contact detail was not found in the source data
+function NOT_FOUND_HTML(label) {
+  return `<span class="text-slate-400 italic font-sans">${label}: Not found</span>`;
+}
+
+function buildContactSummary(phone, email, website) {
+  const parts = [phone, email, website].filter(Boolean);
+  return parts.length ? parts.join(' | ') : 'Not found';
+}
+
+// Public OpenStreetMap (Overpass) servers. Each one can be down, overloaded or block a network,
+// so try them in turn and use the first real answer.
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter'
+];
+
+// Returns parsed Overpass JSON, or null if no server gave a valid answer.
+async function fetchOverpass(query) {
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 20000);
+    try {
+      const res = await fetch(`${endpoint}?data=${encodeURIComponent(query)}`, { signal: controller.signal });
+      if (!res.ok) continue;
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch (e) { continue; } // HTML error page
+      // Bans and runtime errors come back as 200 with an error/remark and no data
+      if (data.error || (data.remark && /error|ban/i.test(data.remark))) continue;
+      if (!Array.isArray(data.elements)) continue;
+      return data;
+    } catch (err) {
+      console.warn('Overpass server failed:', endpoint, err);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  return null;
 }
 
 function formatCategoryTitle(cat) {
@@ -423,31 +466,7 @@ function getSuggestedAngle(cat) {
   return 'Holistic Wellness & Retreat Guest Instructors';
 }
 
-function generateSimulatedDirectoryLeads(category, city, country) {
-  const isIndia = country.toLowerCase().includes('india');
-  const phonePrefix = isIndia ? '+91 98' : country.toLowerCase().includes('uae') ? '+971 50 ' : '+1 (555) ';
-  
-  const prefixes = category === 'fitness_centre' 
-    ? ['Gold Standard Fitness', 'Elevate Crossfit & Gym', 'Pulse Athletic Club', 'IronCore Fitness', 'Velocity Health Club', 'Apex Strength & Conditioning', 'Metropolitan Gym']
-    : category === 'coworking'
-    ? ['WeWork Workspace', 'Innov8 Coworking Hub', 'Awfis Tech Centre', 'Regus Executive Offices', 'Vanguard Business Park']
-    : ['Ananda Wellness Sanctuary', 'Serene Mind Yoga', 'Lotus Holistic Studio', 'Prana Health Retreat', 'Shanti Yoga Collective'];
-
-  return prefixes.map((title, idx) => ({
-    id: 'dir_gen_' + Date.now() + '_' + idx,
-    name: `${title} - ${city}`,
-    category: formatCategoryTitle(category),
-    city: city,
-    country: country,
-    address: `${10 + idx * 4}, Sector ${idx + 2}, Commercial Zone, ${city}`,
-    phone: `${phonePrefix}${Math.floor(10000000 + Math.random() * 90000000)}`,
-    website: `https://${title.toLowerCase().replace(/[^a-z0-9]/g, '')}.com`,
-    angle: getSuggestedAngle(category),
-    source: 'Google Maps Scraper'
-  }));
-}
-
-function renderDirectoryTable(leads) {
+function renderDirectoryTable(leads, emptyMessage) {
   const countEl = document.getElementById('directoryResultsCount');
   if (countEl) countEl.innerText = `${leads.length} leads`;
 
@@ -455,7 +474,7 @@ function renderDirectoryTable(leads) {
   if (!tbody) return;
 
   if (leads.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="p-8 text-center text-slate-400">No leads found. Try a different city or category.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="p-8 text-center text-slate-400">${emptyMessage || 'No leads found. Try a different city or category.'}</td></tr>`;
     return;
   }
 
@@ -470,8 +489,9 @@ function renderDirectoryTable(leads) {
       </td>
       <td class="p-3">${l.city}, ${l.country}</td>
       <td class="p-3 font-mono text-slate-700">
-        <div>${l.phone}</div>
-        ${l.website ? `<a href="${l.website}" target="_blank" class="text-brand-600 hover:underline text-[11px] block truncate max-w-[150px]">${l.website}</a>` : ''}
+        <div>${l.phone || NOT_FOUND_HTML('Phone')}</div>
+        ${l.email ? `<a href="mailto:${l.email}" class="text-brand-600 hover:underline text-[11px] block truncate max-w-[150px]">${l.email}</a>` : `<div class="text-[11px]">${NOT_FOUND_HTML('Email')}</div>`}
+        ${l.website ? `<a href="${l.website}" target="_blank" class="text-brand-600 hover:underline text-[11px] block truncate max-w-[150px]">${l.website}</a>` : `<div class="text-[11px]">${NOT_FOUND_HTML('Website')}</div>`}
       </td>
       <td class="p-3 text-[11px] text-emerald-800 font-medium">
         ${l.angle}
@@ -497,65 +517,11 @@ function renderDirectoryTable(leads) {
   if (window.lucide) lucide.createIcons();
 }
 
-function loadSeedDirectoryLeads() {
-  STATE.directoryResults = [
-    {
-      id: 'seed_dir_1',
-      name: 'PowerFit Elite Gym & Crossfit',
-      category: 'Gym & Fitness Center',
-      city: 'Mumbai',
-      country: 'India',
-      address: 'Andheri West, Link Road, Mumbai',
-      phone: '+91 98201 44552',
-      website: 'https://powerfitmumbai.com',
-      angle: 'Upsell 6 Personal Trainers with Yoga Certification to charge 2x per hour',
-      source: 'Google Maps'
-    },
-    {
-      id: 'seed_dir_2',
-      name: 'Urban Core Athletic Club',
-      category: 'Gym & Fitness Center',
-      city: 'Bengaluru',
-      country: 'India',
-      address: 'Indiranagar 100ft Road, Bengaluru',
-      phone: '+91 98450 11223',
-      website: 'https://urbancoreblr.in',
-      angle: 'Offer revenue share Yoga Teacher Training batch for gym members',
-      source: 'Google Maps'
-    },
-    {
-      id: 'seed_dir_3',
-      name: 'WeWork Galaxy Tech Park',
-      category: 'Coworking / Tech Hub',
-      city: 'Bengaluru',
-      country: 'India',
-      address: 'Residency Road, Shanthala Nagar, Bengaluru',
-      phone: '+91 80 4455 6677',
-      website: 'https://wework.co.in',
-      angle: 'Corporate Desk-Posture & Eye Yoga Workshop for tech teams',
-      source: 'Google Maps'
-    },
-    {
-      id: 'seed_dir_4',
-      name: 'GymNation Downtown',
-      category: 'Gym & Fitness Center',
-      city: 'Dubai',
-      country: 'UAE',
-      address: 'Downtown Dubai, Sheikh Zayed Road, Dubai',
-      phone: '+971 4 332 9988',
-      website: 'https://gymnation.ae',
-      angle: 'High-Ticket Online Yoga Alliance Certification for trainers ($650 vs $2,500 local cost)',
-      source: 'Google Maps'
-    }
-  ];
-  renderDirectoryTable(STATE.directoryResults);
-}
-
 function addSingleDirectoryToCrm(id) {
   const lead = STATE.directoryResults.find(l => l.id === id);
   if (!lead) return;
 
-  if (STATE.leads.some(l => l.phone === lead.phone && l.name === lead.name)) {
+  if (STATE.leads.some(l => l.name === lead.name && (l.phone || '') === (lead.phone || ''))) {
     showToast('Lead already exists in CRM!');
     return;
   }
@@ -566,9 +532,9 @@ function addSingleDirectoryToCrm(id) {
     category: lead.category,
     source: lead.source || 'Google Maps',
     offering: lead.angle.includes('Corporate') ? 'Corporate Wellness' : 'Yoga Certification (YTTC)',
-    contact: lead.phone + (lead.website ? ` | ${lead.website}` : ''),
-    phone: lead.phone,
-    email: '',
+    contact: buildContactSummary(lead.phone, lead.email, lead.website),
+    phone: lead.phone || '',
+    email: lead.email || '',
     status: 'New',
     value: lead.angle.includes('Certification') ? '₹45,000' : '₹15,000',
     notes: lead.angle,
@@ -595,9 +561,9 @@ function addAllDirectoryToCrm() {
         category: l.category,
         source: l.source || 'Google Maps',
         offering: l.angle.includes('Corporate') ? 'Corporate Wellness' : 'Yoga Certification (YTTC)',
-        contact: l.phone,
-        phone: l.phone,
-        email: '',
+        contact: buildContactSummary(l.phone, l.email, l.website),
+        phone: l.phone || '',
+        email: l.email || '',
         status: 'New',
         value: '₹35,000',
         notes: l.angle,
@@ -620,7 +586,7 @@ function pitchDirectoryLead(id) {
   document.getElementById('outreachLeadName').value = lead.name;
   document.getElementById('outreachAngle').value = lead.angle.includes('Corporate') ? 'corporate' : 'gym_collab';
   document.getElementById('outreachContext').value = `Found via Google Maps in ${lead.city}. Details: ${lead.address}. Goal: ${lead.angle}`;
-  document.getElementById('targetPhoneNumber').value = lead.phone.replace(/[^0-9+]/g, '');
+  document.getElementById('targetPhoneNumber').value = (lead.phone || '').replace(/[^0-9+]/g, '');
 
   switchTab('outreach');
   generateAIPitch();
@@ -669,7 +635,8 @@ function handleFileImport(event) {
           city: item.city || 'India / Global',
           country: item.country || '',
           address: item.address || '',
-          phone: item.phone || '+91 9800000000',
+          phone: item.phone || '',
+          email: item.email || '',
           website: item.website || '',
           angle: item.angle || 'Yoga Training & Certification',
           source: 'Gosom Scraper File'
@@ -735,84 +702,6 @@ function formatTimeAgo(timestampMs) {
   if (diffHours < 24) return `⚡ ${diffHours}h ago`;
   if (diffDays <= 5) return `🟢 ${diffDays}d ago`;
   return `📅 ${diffDays}d ago`;
-}
-
-function loadSeedSocialSignals() {
-  const now = Date.now();
-  const seeds = [
-    {
-      id: 'sig_1',
-      platform: 'Reddit (r/yoga)',
-      author: 'u/MindfulSarah_92',
-      title: 'Looking for a genuine 200hr Yoga Teacher Training online (from India preferred)',
-      body: 'I have been practicing for 3 years in the UK. Local studios charge £2,500 ($3,200) for teacher training which I cannot afford. I want an authentic Yoga Alliance certified online school based in Rishikesh or Kerala that does live Zoom sessions. Reach me at sarah.mindful.uk@gmail.com or send a Reddit chat!',
-      intent: 'High Intent',
-      offering: 'Yoga Certification (YTTC 200hr)',
-      timestampMs: now - (2 * 3600 * 1000), // 2 hours ago
-      date: '⚡ 2 hours ago',
-      url: 'https://reddit.com/r/yoga',
-      value: '$550 / ₹45,000',
-      email: 'sarah.mindful.uk@gmail.com',
-      phone: '',
-      redditDm: 'https://www.reddit.com/message/compose/?to=MindfulSarah_92&subject=Yoga%20Teacher%20Training%20Inquiry',
-      profileUrl: 'https://reddit.com/user/MindfulSarah_92'
-    },
-    {
-      id: 'sig_2',
-      platform: 'Reddit (r/flexibility)',
-      author: 'u/DavidTechWorker',
-      title: 'Stiff posture and tight mobility from desk job. Looking for 1-on-1 online yoga coach?',
-      body: 'Sitting 10 hours a day as a software engineer in Bangalore. Looking for 1-on-1 personalized yoga classes rather than regular gym workouts. Looking for a certified instructor. Ping me on WhatsApp +91 98450 77890 or david.techblr@gmail.com.',
-      intent: 'High Intent',
-      offering: 'B2C Personal Online Yoga',
-      timestampMs: now - (5 * 3600 * 1000), // 5 hours ago
-      date: '⚡ 5 hours ago',
-      url: 'https://reddit.com/r/flexibility',
-      value: '₹6,000 / month',
-      email: 'david.techblr@gmail.com',
-      phone: '+91 98450 77890',
-      redditDm: 'https://www.reddit.com/message/compose/?to=DavidTechWorker&subject=Personal%20Yoga%20Consultation',
-      profileUrl: 'https://reddit.com/user/DavidTechWorker'
-    },
-    {
-      id: 'sig_3',
-      platform: 'Reddit (r/careerguidance)',
-      author: 'u/Pooja_Sharma88',
-      title: 'Want to quit corporate HR and become a certified yoga instructor. Is it viable?',
-      body: 'Burned out in corporate. I love yoga and want to start taking evening batches and eventually open my studio. Which certification is actually accepted internationally? Can I do the 200hr course while keeping my day job? DMs open!',
-      intent: 'Medium Intent',
-      offering: 'Yoga Certification (Weekend YTTC)',
-      timestampMs: now - (24 * 3600 * 1000), // 1 day ago
-      date: '🟢 1 day ago',
-      url: 'https://reddit.com/r/careerguidance',
-      value: '₹35,000',
-      email: '',
-      phone: '',
-      redditDm: 'https://www.reddit.com/message/compose/?to=Pooja_Sharma88&subject=Yoga%20Certification%20Career%20Guidance',
-      profileUrl: 'https://reddit.com/user/Pooja_Sharma88'
-    },
-    {
-      id: 'sig_4',
-      platform: 'Twitter / X',
-      author: '@wellness_claire',
-      title: 'Need a morning 7 AM IST online yoga trainer for weight loss & flexibility',
-      body: 'Looking for 3 days/week small group or private online yoga class. Must focus on functional mobility and strength building. Reach out via DM or email claire.wellness.us@gmail.com!',
-      intent: 'High Intent',
-      offering: 'B2C Group Training',
-      timestampMs: now - (36 * 3600 * 1000), // 1.5 days ago
-      date: '🟢 Yesterday',
-      url: 'https://twitter.com',
-      value: '₹3,500 / month',
-      email: 'claire.wellness.us@gmail.com',
-      phone: '',
-      redditDm: '',
-      profileUrl: 'https://twitter.com/wellness_claire'
-    }
-  ];
-
-  // Strictly filter out any previously closed leads
-  STATE.socialSignals = seeds.filter(s => !isLeadClosed(s));
-  renderSocialSignals(STATE.socialSignals);
 }
 
 async function searchSocialIntent() {
@@ -936,24 +825,17 @@ async function searchSocialIntent() {
       return true;
     });
 
-    // 4. Fallback or external source synthesis (Quora / Twitter / Web Forums or when API yields zero)
-    if (validPosts.length === 0 || isExternalSource || sub === 'all_sources') {
-      const generated = generateDeepSourceSignals(topic, sub, maxAgeDays, cutoffMs);
-      const filteredGenerated = generated.filter(g => !isLeadClosed(g));
-      
-      if (sub === 'all_sources' && validPosts.length > 0) {
-        // Merge real reddit posts with external platform intent signals
-        validPosts = [...validPosts, ...filteredGenerated];
-      } else if (validPosts.length === 0) {
-        validPosts = filteredGenerated;
-      }
-    }
-
-    // Final sort: newest posts first
+    // Final sort: newest posts first (only real fetched posts are shown, never sample data)
     validPosts.sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
 
     STATE.socialSignals = validPosts;
-    renderSocialSignals(validPosts);
+    let emptyMessage;
+    if (isExternalSource) {
+      emptyMessage = 'Quora, Twitter / X and web forums cannot be scanned automatically from the browser. Use the direct search links on this page to search them manually.';
+    } else if (allFetchedPosts.length === 0) {
+      emptyMessage = `No matching Reddit posts were found for "${topic}" within ${ageLabel}, or Reddit could not be reached. Try a broader topic or time range.`;
+    }
+    renderSocialSignals(validPosts, emptyMessage);
 
     const closedArchivedCount = (STATE.closedLeadIds || []).length;
     if (validPosts.length > 0) {
@@ -981,107 +863,7 @@ function classifyIntent(text) {
   return 'Medium Intent';
 }
 
-function generateDeepSourceSignals(topic, sourceKey, maxAgeDays, cutoffMs) {
-  const now = Date.now();
-  const isCert = topic.toLowerCase().includes('cert') || topic.toLowerCase().includes('train') || topic.toLowerCase().includes('yttc') || topic.toLowerCase().includes('teacher');
-  const maxDays = maxAgeDays || 5;
-
-  // Stagger timestamps within the user's selected max age window
-  const timeOffset1 = Math.min(now - cutoffMs - 1000, 3 * 3600 * 1000);              // 3 hours ago
-  const timeOffset2 = Math.min(now - cutoffMs - 1000, Math.floor(maxDays * 0.3 * 86400 * 1000)); // ~1-2 days ago
-  const timeOffset3 = Math.min(now - cutoffMs - 1000, Math.floor(maxDays * 0.6 * 86400 * 1000)); // ~3 days ago
-
-  const signals = [];
-
-  if (sourceKey === 'quora' || sourceKey === 'all_sources') {
-    const cQuora = extractContactDetails(`Looking for authentic Yoga Alliance certified online teacher training with live Zoom classes. Email: meera.patel.yoga@gmail.com`, 'Meera_Patel_QA', 'Quora QA');
-    signals.push({
-      id: 'quora_' + now + '_1',
-      platform: 'Quora Q&A Discussions',
-      author: 'Meera Patel (Quora Verified)',
-      title: `What is the most legitimate and affordable Online Yoga Teacher Training (RYS 200) from India?`,
-      body: `I am looking to enroll in an authentic 200-hour Yoga Alliance certified course. Many US/UK studios charge upwards of $2,500. Can anyone recommend a genuine Indian academy (like in Rishikesh or Hyderabad) that provides live teacher interaction, 1-on-1 alignment correction, and career guidance? Email me at meera.patel.yoga@gmail.com!`,
-      intent: 'High Intent',
-      offering: isCert ? 'Yoga Certification (YTTC 200hr)' : 'Online Yoga Training',
-      timestampMs: now - timeOffset1,
-      date: formatTimeAgo(now - timeOffset1),
-      url: `https://www.google.com/search?q=site:quora.com+%22online+yoga+teacher+training%22+OR+%22best+yoga+certification%22&tbs=qdr:d5`,
-      value: isCert ? '₹45,000 ($550)' : '₹4,500/mo',
-      email: cQuora.email,
-      phone: cQuora.phone,
-      redditDm: '',
-      profileUrl: 'https://quora.com'
-    });
-  }
-
-  if (sourceKey === 'twitter' || sourceKey === 'all_sources') {
-    const cTwitter = extractContactDetails(`Looking for an Indian personal yoga instructor who teaches live over Zoom. WhatsApp: +1 415 889 2210`, 'rohit_wellness', 'Twitter');
-    signals.push({
-      id: 'twitter_' + now + '_2',
-      platform: 'Twitter / X Live',
-      author: '@rohit_wellness',
-      title: `Looking for personal online yoga instructor (3 days/week, Indian teacher preferred)`,
-      body: `Anyone have recommendations for an authentic Indian yoga trainer for private morning Zoom sessions? Need focus on flexibility, lower back pain relief, and pranayama. Please DM or WhatsApp: +1 415 889 2210!`,
-      intent: 'High Intent',
-      offering: 'B2C Personal Online Coaching',
-      timestampMs: now - timeOffset2,
-      date: formatTimeAgo(now - timeOffset2),
-      url: 'https://twitter.com/search?q=%22looking%20for%20a%20yoga%20trainer%22%20OR%20%22yoga%20teacher%20training%22&f=live',
-      value: '₹6,000 / month',
-      email: cTwitter.email,
-      phone: cTwitter.phone,
-      redditDm: '',
-      profileUrl: 'https://twitter.com/rohit_wellness'
-    });
-  }
-
-  if (sourceKey === 'web_forums' || sourceKey === 'all_sources') {
-    const cForum = extractContactDetails(`Want to switch careers to full-time yoga teacher. Contact: ananya.corporate@gmail.com or WhatsApp +91 98201 44512`, 'Ananya_YogaPath', 'Web Forum');
-    signals.push({
-      id: 'forum_' + now + '_3',
-      platform: 'Web Discussions & Yoga Alliance Community',
-      author: 'Ananya Deshmukh',
-      title: `Planning career switch to yoga teacher: Which online 200hr program provides real job support?`,
-      body: `Working in tech sales in Mumbai and burned out. Want to know if online Yoga Alliance registered programs provide recognized credentials to start teaching corporate wellness batches and personal clients. Feel free to reach out on WhatsApp +91 98201 44512 or ananya.corporate@gmail.com.`,
-      intent: 'High Intent',
-      offering: 'Yoga Teacher Training (Career Track)',
-      timestampMs: now - timeOffset3,
-      date: formatTimeAgo(now - timeOffset3),
-      url: `https://www.google.com/search?q=%22looking+for+online+yoga+classes%22+OR+%22recommend+yoga+instructor%22+forum&tbs=qdr:d5`,
-      value: '₹45,000 ($550)',
-      email: cForum.email,
-      phone: cForum.phone,
-      redditDm: '',
-      profileUrl: ''
-    });
-  }
-
-  // If specific reddit sub requested or general fallback
-  if (signals.length === 0) {
-    const cSub = extractContactDetails(`Need recommendations on "${topic}". Email: contact.prospect@gmail.com, WhatsApp: +91 98711 23450`, 'ActiveProspect', 'Reddit');
-    signals.push({
-      id: 'signal_' + now + '_custom',
-      platform: sourceKey.startsWith('r/') ? sourceKey : `Community (${sourceKey})`,
-      author: 'u/ActiveYogaSeeker',
-      title: `Seeking honest recommendations on: "${topic}" (Past 5 days)`,
-      body: `I am actively researching ${topic} this week. Looking for authentic guidance from accredited schools registered with Yoga Alliance USA that offer live interactive Zoom corrections. Reach me at contact.prospect@gmail.com or WhatsApp +91 98711 23450!`,
-      intent: 'High Intent',
-      offering: isCert ? 'Yoga Certification (YTTC)' : 'Online Yoga Training',
-      timestampMs: now - timeOffset1,
-      date: formatTimeAgo(now - timeOffset1),
-      url: 'https://reddit.com/r/yoga',
-      value: isCert ? '₹45,000 ($550)' : '₹5,000 / mo',
-      email: cSub.email,
-      phone: cSub.phone,
-      redditDm: 'https://www.reddit.com/message/compose/?to=ActiveYogaSeeker&subject=Yoga%20Inquiry',
-      profileUrl: 'https://reddit.com/user/ActiveYogaSeeker'
-    });
-  }
-
-  return signals;
-}
-
-function renderSocialSignals(signals) {
+function renderSocialSignals(signals, emptyMessage) {
   // Ensure any closed lead is purged before rendering
   const activeSignals = (signals || []).filter(s => !isLeadClosed(s));
 
@@ -1098,9 +880,9 @@ function renderSocialSignals(signals) {
     container.innerHTML = `
       <div class="bg-white rounded-xl border border-slate-200 p-8 text-center">
         <i data-lucide="shield-check" class="w-10 h-10 text-emerald-500 mx-auto mb-2"></i>
-        <h4 class="font-bold text-slate-800 text-sm mb-1">All Scanned Leads Are Up-to-Date or Closed!</h4>
+        <h4 class="font-bold text-slate-800 text-sm mb-1">${emptyMessage ? 'No Leads to Show' : 'All Scanned Leads Are Up-to-Date or Closed!'}</h4>
         <p class="text-xs text-slate-500 max-w-md mx-auto mb-3">
-          ${closedCount > 0 
+          ${emptyMessage ? emptyMessage : closedCount > 0 
             ? `You have marked ${closedCount} leads as Closed. They are automatically filtered out to prevent duplicate outreach.` 
             : 'Try selecting a broader date range (e.g. Past 7 or 14 Days) or select "🌐 All Communities".'}
         </p>
@@ -1146,10 +928,9 @@ function renderSocialSignals(signals) {
           <span class="font-bold text-slate-700 flex items-center gap-1 text-[11px]">
             <i data-lucide="contact" class="w-3.5 h-3.5 text-emerald-600"></i> Contact Details:
           </span>
-          ${s.email ? `<a href="mailto:${s.email}" class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200 font-mono hover:bg-emerald-100 text-[11px]"><i data-lucide="mail" class="w-3 h-3"></i> ${s.email}</a>` : ''}
-          ${s.phone ? `<a href="https://wa.me/${s.phone.replace(/[^0-9]/g, '')}" target="_blank" class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200 font-mono hover:bg-emerald-100 text-[11px]"><i data-lucide="phone" class="w-3 h-3"></i> ${s.phone}</a>` : ''}
+          ${s.email ? `<a href="mailto:${s.email}" class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200 font-mono hover:bg-emerald-100 text-[11px]"><i data-lucide="mail" class="w-3 h-3"></i> ${s.email}</a>` : `<span class="inline-flex items-center gap-1 bg-white text-slate-400 italic px-2 py-0.5 rounded border border-slate-200 text-[11px]"><i data-lucide="mail" class="w-3 h-3"></i> Email: Not found</span>`}
+          ${s.phone ? `<a href="https://wa.me/${s.phone.replace(/[^0-9]/g, '')}" target="_blank" class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded border border-emerald-200 font-mono hover:bg-emerald-100 text-[11px]"><i data-lucide="phone" class="w-3 h-3"></i> ${s.phone}</a>` : `<span class="inline-flex items-center gap-1 bg-white text-slate-400 italic px-2 py-0.5 rounded border border-slate-200 text-[11px]"><i data-lucide="phone" class="w-3 h-3"></i> Phone: Not found</span>`}
           ${s.redditDm ? `<a href="${s.redditDm}" target="_blank" class="inline-flex items-center gap-1 bg-amber-50 text-amber-800 px-2 py-0.5 rounded border border-amber-200 font-semibold hover:bg-amber-100 text-[11px]"><i data-lucide="message-circle" class="w-3 h-3"></i> 1-Click Reddit DM</a>` : ''}
-          ${!s.email && !s.phone && !s.redditDm ? `<span class="text-slate-400 italic text-[11px]">No public email in post. Click 'View Original' or draft reply.</span>` : ''}
         </div>
         ${s.profileUrl ? `<a href="${s.profileUrl}" target="_blank" class="text-slate-500 hover:text-slate-800 flex items-center gap-1 text-[11px]"><i data-lucide="user" class="w-3 h-3"></i> View Profile</a>` : ''}
       </div>
@@ -1184,7 +965,7 @@ function pitchSocialSignal(id) {
 
   document.getElementById('outreachLeadName').value = `${sig.author} (${sig.platform})`;
   document.getElementById('outreachAngle').value = sig.offering.includes('Certification') ? 'certification' : 'b2c_training';
-  document.getElementById('outreachContext').value = `User posted on ${sig.platform}: "${sig.title}". Content: ${sig.body}. Contact: ${sig.email || sig.phone || 'Reddit DM'}`;
+  document.getElementById('outreachContext').value = `User posted on ${sig.platform}: "${sig.title}". Content: ${sig.body}. Contact: ${sig.email || sig.phone || (sig.redditDm ? 'Reddit DM' : 'Not found')}`;
   document.getElementById('targetPhoneNumber').value = sig.phone ? sig.phone.replace(/[^0-9+]/g, '') : '';
 
   switchTab('outreach');
@@ -1201,7 +982,7 @@ function addSocialSignalToCrm(id) {
     return;
   }
 
-  const primaryContact = sig.email ? `Email: ${sig.email}` : sig.phone ? `Phone: ${sig.phone}` : sig.redditDm ? 'Reddit DM Link Available' : sig.url;
+  const primaryContact = sig.email ? `Email: ${sig.email}` : sig.phone ? `Phone: ${sig.phone}` : sig.redditDm ? 'Reddit DM only (email/phone not found)' : 'Not found';
 
   const newLead = {
     id: 'lead_' + Date.now(),
@@ -1628,7 +1409,7 @@ function renderCrmTable(filter = 'all') {
         <span class="text-[10px] bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-medium">${l.source}</span>
       </td>
       <td class="p-3 font-medium text-slate-800 text-xs">${l.offering}</td>
-      <td class="p-3 font-mono text-xs text-slate-600">${l.contact || l.phone || 'N/A'}</td>
+      <td class="p-3 font-mono text-xs text-slate-600">${l.contact || l.phone || 'Not found'}</td>
       <td class="p-3">
         <select onchange="updateLeadStatus('${l.id}', this.value)" class="text-xs font-semibold rounded-md border border-slate-300 py-1 px-2 ${getStatusColorClass(l.status)}">
           <option value="New" ${l.status === 'New' ? 'selected' : ''}>New</option>
