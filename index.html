@@ -563,7 +563,7 @@
               <select id="socialSubreddit"
                 class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-500 font-medium">
                 <optgroup label="🌟 Multi-Source Deep Scanners">
-                  <option value="all_sources">🌐 All Communities (Reddit + Quora + Twitter + Forums)</option>
+                  <option value="all_sources">🌐 All Sources (Reddit + Quora + X/Twitter + Forums, needs keys)</option>
                   <option value="all_yoga_communities" selected>🧘 All Yoga Communities (r/yoga + r/yogateachers)</option>
                   <option value="all_wellness_fitness">💪 Fitness & Mobility (r/flexibility + r/Fitness + r/wellness)</option>
                   <option value="all_india_communities">🇮🇳 All India City Subreddits (r/india + r/bangalore + r/mumbai + r/delhi)</option>
@@ -1500,6 +1500,53 @@
           </div>
         </div>
 
+        <!-- Lead Search API Keys -->
+        <div class="p-4 bg-amber-50 rounded-xl border border-amber-200 space-y-4">
+          <div class="flex items-start gap-3">
+            <div class="p-2 bg-amber-500 text-white rounded-lg"><i data-lucide="search" class="w-5 h-5"></i></div>
+            <div>
+              <h3 class="font-bold text-slate-900 text-sm">Lead Search Keys (for Social Intent Hunter)</h3>
+              <p class="text-xs text-slate-600 leading-relaxed">
+                Reddit and the web search services only answer requests that carry your own key. Without these keys the
+                Social Intent Hunter shows no results (it never shows sample data). Keys are saved only in this browser.
+              </p>
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Reddit Client ID <span class="normal-case font-normal text-slate-500">(searches Reddit communities)</span></label>
+            <input type="text" id="cfgRedditClientId" placeholder="e.g. aB3dE5fG7hI9jK1lM2nO"
+              class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-mono">
+            <details class="mt-1 text-[11px] text-slate-600">
+              <summary class="cursor-pointer font-semibold text-amber-800">How to get it</summary>
+              <ol class="list-decimal ml-5 mt-1 space-y-0.5">
+                <li>Sign in to Reddit and open <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener noreferrer" class="underline">reddit.com/prefs/apps</a>.</li>
+                <li>Click "create another app", choose type <strong>installed app</strong>, and enter any name.</li>
+                <li>For redirect uri enter your site address (e.g. <span class="font-mono">https://informavijit.github.io/FreeYogaLeads/</span>).</li>
+                <li>Copy the ID shown under the app name and paste it here. No secret is needed.</li>
+              </ol>
+              <p class="mt-1">Reddit now reviews new API apps under its Responsible Builder Policy, so access may need Reddit's approval and can take some time.</p>
+            </details>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Serper API Key <span class="normal-case font-normal text-slate-500">(Google results, preferred)</span></label>
+              <input type="password" id="cfgSerperApiKey" placeholder="Serper key"
+                class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-mono">
+              <p class="text-[11px] text-slate-500 mt-1">Free sign-up with 2,500 searches at <a href="https://serper.dev" target="_blank" rel="noopener noreferrer" class="underline">serper.dev</a>, then paid.</p>
+            </div>
+            <div>
+              <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Tavily API Key <span class="normal-case font-normal text-slate-500">(alternative)</span></label>
+              <input type="password" id="cfgTavilyApiKey" placeholder="tvly-..."
+                class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-mono">
+              <p class="text-[11px] text-slate-500 mt-1">Free 1,000 searches every month at <a href="https://tavily.com" target="_blank" rel="noopener noreferrer" class="underline">tavily.com</a>. Used when no Serper key is set.</p>
+            </div>
+          </div>
+          <p class="text-[11px] text-slate-500">A web search key is used for Quora, X / Twitter and web forums. Each search uses one credit per source.
+            Note: these keys sit in your browser, so anyone using this browser could see them. Don't share a browser profile that holds paid keys.</p>
+        </div>
+
         <!-- Business Profile Information -->
         <div class="space-y-4">
           <h3 class="text-sm font-bold text-slate-800 uppercase tracking-wider border-b border-slate-100 pb-2">Your Yoga
@@ -1994,7 +2041,7 @@
   </div>
 
   <!-- App Script -->
-  <script src="app.js?v=2.5"></script>
+  <script src="app.js?v=2.6"></script>
   <script>
     lucide.createIcons();
   </script>

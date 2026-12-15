@@ -49,6 +49,9 @@ const STATE = {
   },
   settings: {
     geminiApiKey: '',
+    redditClientId: '',
+    serperApiKey: '',
+    tavilyApiKey: '',
     brandName: 'Bodhi School of Yoga',
     founderName: 'Ashok Kumar Vankineni & Team',
     whatsapp: '+91 9870347348',
@@ -194,6 +197,9 @@ function loadFromLocalStorage() {
   // Apply settings to UI
   if (document.getElementById('geminiApiKey')) {
     document.getElementById('geminiApiKey').value = STATE.settings.geminiApiKey || '';
+    if (document.getElementById('cfgRedditClientId')) document.getElementById('cfgRedditClientId').value = STATE.settings.redditClientId || '';
+    if (document.getElementById('cfgSerperApiKey')) document.getElementById('cfgSerperApiKey').value = STATE.settings.serperApiKey || '';
+    if (document.getElementById('cfgTavilyApiKey')) document.getElementById('cfgTavilyApiKey').value = STATE.settings.tavilyApiKey || '';
     document.getElementById('cfgBrandName').value = STATE.settings.brandName || '';
     document.getElementById('cfgFounderName').value = STATE.settings.founderName || '';
     document.getElementById('cfgWhatsApp').value = STATE.settings.whatsapp || '';
@@ -723,135 +729,333 @@ async function searchSocialIntent() {
   }
 
   const ageLabel = maxAgeDays ? `Past ${maxAgeDays} Days` : 'All Time';
-  showToast(`Deep Scanning "${topic}" in ${ageLabel}...`);
+  showToast(`Scanning "${topic}" in ${ageLabel}...`);
 
   try {
+    // Which sources to search
     let targetSubs = [];
-    let isExternalSource = false;
-
-    if (SUBREDDIT_GROUPS[sub]) {
+    let webSources = [];
+    if (sub === 'all_sources') {
+      targetSubs = SUBREDDIT_GROUPS.all_sources;
+      webSources = Object.keys(WEB_SOURCES);
+    } else if (SUBREDDIT_GROUPS[sub]) {
       targetSubs = SUBREDDIT_GROUPS[sub];
-    } else if (sub === 'quora' || sub === 'twitter' || sub === 'web_forums') {
-      isExternalSource = true;
-      targetSubs = [];
+    } else if (WEB_SOURCES[sub]) {
+      webSources = [sub];
     } else {
       targetSubs = [sub];
     }
 
-    // Determine Reddit API time parameter based on selected max age
-    let timeParam = 'week';
-    if (maxAgeDays && maxAgeDays <= 1) timeParam = 'day';
-    else if (maxAgeDays && maxAgeDays <= 7) timeParam = 'week';
-    else if (maxAgeDays && maxAgeDays <= 30) timeParam = 'month';
-    else timeParam = 'all';
+    const allFetchedPosts = [];
+    const problems = [];
 
-    let allFetchedPosts = [];
+    const tasks = [];
+    if (targetSubs.length > 0) tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
+    if (webSources.length > 0) tasks.push(searchWebDiscussions(topic, webSources, maxAgeDays));
+    const outcomes = await Promise.all(tasks);
+    outcomes.forEach(o => {
+      allFetchedPosts.push(...o.posts);
+      if (o.problem) problems.push(o.problem);
+    });
 
-    // 1. Fetch Reddit communities in parallel
-    if (targetSubs.length > 0) {
-      const fetchPromises = targetSubs.map(async (targetSub) => {
-        try {
-          const query = encodeURIComponent(topic);
-          const redditUrl = `https://www.reddit.com/r/${targetSub}/search.json?q=${query}&sort=new&t=${timeParam}&limit=15`;
-          const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(redditUrl)}`;
-          
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 6500);
-          
-          const res = await fetch(proxyUrl, { signal: controller.signal });
-          clearTimeout(timeoutId);
-          
-          if (res.ok) {
-            const jsonWrapper = await res.json();
-            const data = JSON.parse(jsonWrapper.contents);
-            if (data && data.data && data.data.children) {
-              return data.data.children.map(c => {
-                const d = c.data;
-                const fullText = (d.title || '') + ' ' + (d.selftext || '');
-                const contacts = extractContactDetails(fullText, d.author, `Reddit (r/${d.subreddit})`);
-                const postMs = (d.created_utc || 0) * 1000;
-
-                return {
-                  id: 'reddit_' + d.id,
-                  platform: `Reddit (r/${d.subreddit})`,
-                  author: `u/${d.author}`,
-                  title: d.title || 'Inquiry on Yoga Training',
-                  body: d.selftext ? d.selftext.substring(0, 320) + '...' : 'User seeking recommendations or guidance in active thread.',
-                  intent: classifyIntent(fullText),
-                  offering: topic.toLowerCase().includes('training') || topic.toLowerCase().includes('certification') || topic.toLowerCase().includes('yttc')
-                    ? 'Yoga Certification (YTTC 200hr/300hr)'
-                    : 'Online Personal Yoga Classes',
-                  timestampMs: postMs,
-                  date: formatTimeAgo(postMs),
-                  url: `https://reddit.com${d.permalink}`,
-                  value: topic.toLowerCase().includes('certification') || topic.toLowerCase().includes('training') ? '₹45,000 ($550)' : '₹4,500/mo',
-                  email: contacts.email,
-                  phone: contacts.phone,
-                  redditDm: contacts.redditDm,
-                  profileUrl: contacts.profileUrl
-                };
-              });
-            }
-          }
-        } catch(subErr) {
-          // Individual sub fetch error or timeout
-        }
-        return [];
-      });
-
-      const results = await Promise.allSettled(fetchPromises);
-      results.forEach(r => {
-        if (r.status === 'fulfilled' && Array.isArray(r.value)) {
-          allFetchedPosts.push(...r.value);
-        }
-      });
-    }
-
-    // 2. Strict filtering:
-    // a) Apply cutoffMs (max age filter)
-    // b) Exclude any Closed Lead (isLeadClosed)
+    // Strict filtering: max age (when the source gives a date) and closed leads
     let validPosts = allFetchedPosts.filter(p => {
       if (cutoffMs && p.timestampMs && p.timestampMs < cutoffMs) return false;
       if (isLeadClosed(p)) return false;
       return true;
     });
 
-    // 3. Deduplicate by unique post ID and author
-    const seenMap = new Map();
+    // Deduplicate by post ID / URL
+    const seen = new Set();
     validPosts = validPosts.filter(p => {
-      const key = `${p.id}_${p.author}`.toLowerCase();
-      if (seenMap.has(key)) return false;
-      seenMap.set(key, true);
+      const key = String(p.url || p.id).toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
       return true;
     });
 
-    // Final sort: newest posts first (only real fetched posts are shown, never sample data)
+    // Newest first; posts with no known date go last
     validPosts.sort((a, b) => (b.timestampMs || 0) - (a.timestampMs || 0));
 
     STATE.socialSignals = validPosts;
+
     let emptyMessage;
-    if (isExternalSource) {
-      emptyMessage = 'Quora, Twitter / X and web forums cannot be scanned automatically from the browser. Use the direct search links on this page to search them manually.';
-    } else if (allFetchedPosts.length === 0) {
-      emptyMessage = `No matching Reddit posts were found for "${topic}" within ${ageLabel}, or Reddit could not be reached. Try a broader topic or time range.`;
+    if (validPosts.length === 0) {
+      emptyMessage = problems.length > 0
+        ? problems.join(' ')
+        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range.`;
     }
     renderSocialSignals(validPosts, emptyMessage);
 
     const closedArchivedCount = (STATE.closedLeadIds || []).length;
     if (validPosts.length > 0) {
-      showToast(`🎯 Found ${validPosts.length} active leads within ${ageLabel}! ${closedArchivedCount > 0 ? `(${closedArchivedCount} closed leads filtered)` : ''}`);
+      showToast(`🎯 Found ${validPosts.length} real posts within ${ageLabel}${problems.length ? ' (some sources failed)' : ''}.${closedArchivedCount > 0 ? ` ${closedArchivedCount} closed leads filtered.` : ''}`);
+      if (problems.length) console.warn('Some social sources failed:', problems);
     } else {
-      showToast(`No new leads within ${ageLabel}. ${closedArchivedCount > 0 ? `(${closedArchivedCount} leads previously marked closed)` : ''}`);
+      showToast(problems.length ? 'Scan could not complete. See the message in the results.' : `No new posts within ${ageLabel}.`);
     }
 
   } catch(e) {
     console.error('Social search error:', e);
-    showToast('Search completed.');
+    renderSocialSignals([], 'The scan hit an unexpected error. Please try again.');
+    showToast('Scan failed.');
   } finally {
     if (btn) {
       btn.disabled = false;
       btn.classList.remove('opacity-50');
     }
+  }
+}
+
+function getOfferingForTopic(topic) {
+  const t = topic.toLowerCase();
+  return t.includes('training') || t.includes('certification') || t.includes('yttc')
+    ? 'Yoga Certification (YTTC 200hr/300hr)'
+    : 'Online Personal Yoga Classes';
+}
+
+function getValueForTopic(topic) {
+  const t = topic.toLowerCase();
+  return t.includes('certification') || t.includes('training') ? '₹45,000 ($550)' : '₹4,500/mo';
+}
+
+// ----------------------------------------------------------------------------
+// Reddit: official API (oauth.reddit.com) with an "installed app" Client ID.
+// The installed-app sign-in needs no secret, so it is safe to use from a browser page.
+// ----------------------------------------------------------------------------
+const REDDIT_TOKEN = { value: '', expiresAt: 0, clientId: '' };
+
+function getRedditDeviceId() {
+  let id = localStorage.getItem('yogalead_reddit_device_id');
+  if (!id) {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    id = Array.from(crypto.getRandomValues(new Uint8Array(30)), n => chars[n % chars.length]).join('');
+    localStorage.setItem('yogalead_reddit_device_id', id);
+  }
+  return id;
+}
+
+async function getRedditToken(clientId) {
+  if (REDDIT_TOKEN.value && REDDIT_TOKEN.clientId === clientId && Date.now() < REDDIT_TOKEN.expiresAt - 60000) {
+    return REDDIT_TOKEN.value;
+  }
+  const res = await fetchWithTimeout('https://www.reddit.com/api/v1/access_token', {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Basic ' + btoa(clientId + ':'),
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body: new URLSearchParams({
+      grant_type: 'https://oauth.reddit.com/grants/installed_client',
+      device_id: getRedditDeviceId()
+    }).toString()
+  }, 12000);
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* non-JSON error page */ }
+  if (!res.ok || !data.access_token) {
+    throw new Error(data.error ? `${data.error}` : `HTTP ${res.status}`);
+  }
+  REDDIT_TOKEN.value = data.access_token;
+  REDDIT_TOKEN.clientId = clientId;
+  REDDIT_TOKEN.expiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+  return data.access_token;
+}
+
+function redditTimeParam(maxAgeDays) {
+  if (!maxAgeDays) return 'all';
+  if (maxAgeDays <= 1) return 'day';
+  if (maxAgeDays <= 7) return 'week';
+  if (maxAgeDays <= 31) return 'month';
+  return 'year';
+}
+
+function mapRedditPost(d, topic) {
+  const fullText = (d.title || '') + ' ' + (d.selftext || '');
+  const contacts = extractContactDetails(fullText, d.author, `Reddit (r/${d.subreddit})`);
+  const postMs = (d.created_utc || 0) * 1000;
+  return {
+    id: 'reddit_' + d.id,
+    platform: `Reddit (r/${d.subreddit})`,
+    author: `u/${d.author}`,
+    title: d.title || '(untitled post)',
+    body: d.selftext ? d.selftext.substring(0, 320) + (d.selftext.length > 320 ? '...' : '') : '(No text in this post. Open the original to read the discussion.)',
+    intent: classifyIntent(fullText),
+    offering: getOfferingForTopic(topic),
+    timestampMs: postMs || null,
+    date: postMs ? formatTimeAgo(postMs) : 'Date unknown',
+    url: `https://www.reddit.com${d.permalink}`,
+    value: getValueForTopic(topic),
+    email: contacts.email,
+    phone: contacts.phone,
+    redditDm: d.author && d.author !== '[deleted]' ? contacts.redditDm : '',
+    profileUrl: d.author && d.author !== '[deleted]' ? contacts.profileUrl : ''
+  };
+}
+
+// Returns { posts, problem } where problem is a user-facing reason when nothing could be fetched.
+async function searchRedditPosts(topic, subs, maxAgeDays) {
+  const clientId = (STATE.settings.redditClientId || '').trim();
+  let token = null;
+  let authError = '';
+  if (clientId) {
+    try { token = await getRedditToken(clientId); }
+    catch (e) { authError = e.message; }
+  }
+
+  const params = new URLSearchParams({
+    q: topic, restrict_sr: '1', sort: 'new', t: redditTimeParam(maxAgeDays), limit: '25', raw_json: '1'
+  }).toString();
+
+  let failures = 0;
+  const lists = await Promise.all(subs.map(async (targetSub) => {
+    const url = token
+      ? `https://oauth.reddit.com/r/${encodeURIComponent(targetSub)}/search?${params}`
+      : `https://www.reddit.com/r/${encodeURIComponent(targetSub)}/search.json?${params}`; // works only if Reddit allows anonymous access
+    try {
+      const res = await fetchWithTimeout(url, token ? { headers: { 'Authorization': 'Bearer ' + token } } : {}, 12000);
+      if (!res.ok) { failures++; return []; }
+      const data = await res.json();
+      return (data?.data?.children || []).map(c => mapRedditPost(c.data, topic));
+    } catch (e) {
+      failures++;
+      return [];
+    }
+  }));
+
+  const posts = lists.flat();
+  let problem = '';
+  if (failures === subs.length) {
+    if (authError) {
+      problem = `Reddit sign-in failed (${authError}). Check the Reddit Client ID in Settings, and that the Reddit app type is "installed app".`;
+    } else if (!clientId) {
+      problem = 'Reddit blocks searches without an API key. Add your Reddit Client ID in Settings (see "How to get it" there).';
+    } else {
+      problem = 'Reddit did not answer (it may be rate-limiting or down). Please try again in a minute.';
+    }
+  }
+  return { posts, problem };
+}
+
+// ----------------------------------------------------------------------------
+// Quora, X/Twitter and web forums: searched through a web search API
+// (Serper = Google results, or Tavily). Both allow calls from a browser page.
+// ----------------------------------------------------------------------------
+const WEB_SOURCES = {
+  quora: { label: 'Quora', query: t => `${t} site:quora.com`, domains: ['quora.com'] },
+  twitter: { label: 'X / Twitter', query: t => `${t} (site:x.com OR site:twitter.com)`, domains: ['x.com', 'twitter.com'] },
+  web_forums: {
+    label: 'Web Forums',
+    query: t => `${t} ("looking for" OR recommend OR suggest) (forum OR community OR discussion) -site:quora.com -site:reddit.com`,
+    domains: []
+  }
+};
+
+function parseResultDate(str) {
+  if (!str) return null;
+  const rel = String(str).match(/(\d+)\s*(minute|min|hour|hr|day|week|month|year)s?\s+ago/i);
+  if (rel) {
+    const n = parseInt(rel[1], 10);
+    const unit = rel[2].toLowerCase();
+    const ms = unit.startsWith('min') ? 60000 : unit.startsWith('h') ? 3600000 : unit === 'day' ? 86400000
+      : unit === 'week' ? 7 * 86400000 : unit === 'month' ? 30 * 86400000 : 365 * 86400000;
+    return Date.now() - n * ms;
+  }
+  const parsed = Date.parse(str);
+  return isNaN(parsed) ? null : parsed;
+}
+
+function mapWebResult(r, sourceKey, topic) {
+  const src = WEB_SOURCES[sourceKey];
+  let host = '';
+  try { host = new URL(r.url).hostname.replace(/^www\./, ''); } catch (e) { host = src.label; }
+  const snippet = r.snippet || '';
+  const contacts = extractContactDetails(`${r.title || ''} ${snippet}`, '', src.label);
+  const ts = parseResultDate(r.date);
+  return {
+    id: 'web_' + r.url,
+    platform: sourceKey === 'web_forums' ? `Web Forum (${host})` : src.label,
+    author: r.url.replace(/^https?:\/\/(www\.)?/, ''),   // unique per page, used for "Mark Closed"
+    authorLabel: host,
+    title: r.title || '(untitled page)',
+    body: snippet || '(No preview text. Open the original to read the discussion.)',
+    intent: classifyIntent(`${r.title || ''} ${snippet}`),
+    offering: getOfferingForTopic(topic),
+    timestampMs: ts,
+    date: ts ? formatTimeAgo(ts) : 'Date unknown',
+    url: r.url,
+    value: getValueForTopic(topic),
+    email: contacts.email,
+    phone: contacts.phone,
+    redditDm: '',
+    profileUrl: ''
+  };
+}
+
+async function runSerperSearch(apiKey, query, maxAgeDays) {
+  const body = { q: query, num: 20 };
+  if (maxAgeDays) body.tbs = maxAgeDays <= 1 ? 'qdr:d' : maxAgeDays <= 7 ? 'qdr:w' : maxAgeDays <= 31 ? 'qdr:m' : 'qdr:y';
+  const res = await fetchWithTimeout('https://google.serper.dev/search', {
+    method: 'POST',
+    headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }, 15000);
+  if (!res.ok) throw new Error(`Serper HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.organic || []).map(o => ({ title: o.title, url: o.link, snippet: o.snippet, date: o.date }));
+}
+
+async function runTavilySearch(apiKey, query, domains, maxAgeDays) {
+  const body = { query, max_results: 20, search_depth: 'basic' };
+  if (domains.length) body.include_domains = domains;
+  else body.exclude_domains = ['quora.com', 'reddit.com'];
+  if (maxAgeDays) body.time_range = maxAgeDays <= 1 ? 'day' : maxAgeDays <= 7 ? 'week' : maxAgeDays <= 31 ? 'month' : 'year';
+  const res = await fetchWithTimeout('https://api.tavily.com/search', {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }, 20000);
+  if (!res.ok) throw new Error(`Tavily HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.results || []).map(o => ({ title: o.title, url: o.url, snippet: o.content, date: o.published_date }));
+}
+
+async function searchWebDiscussions(topic, sourceKeys, maxAgeDays) {
+  const serperKey = (STATE.settings.serperApiKey || '').trim();
+  const tavilyKey = (STATE.settings.tavilyApiKey || '').trim();
+  const labels = sourceKeys.map(k => WEB_SOURCES[k].label).join(', ');
+  if (!serperKey && !tavilyKey) {
+    return { posts: [], problem: `${labels} can only be searched with a web search API key. Add a free Serper or Tavily key in Settings (or use the manual search links on this page).` };
+  }
+
+  let failures = 0;
+  let lastError = '';
+  const lists = await Promise.all(sourceKeys.map(async (key) => {
+    const src = WEB_SOURCES[key];
+    try {
+      const results = serperKey
+        ? await runSerperSearch(serperKey, src.query(topic), maxAgeDays)
+        : await runTavilySearch(tavilyKey, src.query(topic).replace(/\s+-?site:\S+|\s*\(site:[^)]*\)/g, '').trim(), src.domains, maxAgeDays);
+      return results.filter(r => r.url).map(r => mapWebResult(r, key, topic));
+    } catch (e) {
+      failures++;
+      lastError = e.message;
+      return [];
+    }
+  }));
+
+  const problem = failures === sourceKeys.length
+    ? `The web search for ${labels} failed (${lastError}). Check your ${serperKey ? 'Serper' : 'Tavily'} key in Settings and its remaining free credits.`
+    : '';
+  return { posts: lists.flat(), problem };
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 12000) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -899,14 +1103,14 @@ function renderSocialSignals(signals, emptyMessage) {
 
   container.innerHTML = activeSignals.map(s => {
     const freshnessText = s.date || formatTimeAgo(s.timestampMs || Date.now());
-    const isPast5Days = s.timestampMs ? (Date.now() - s.timestampMs <= 5 * 86400 * 1000) : true;
+    const isPast5Days = s.timestampMs ? (Date.now() - s.timestampMs <= 5 * 86400 * 1000) : false;
 
     return `
     <div class="bg-white rounded-xl border border-slate-200 p-5 shadow-xs hover:border-amber-300 transition-all">
       <div class="flex flex-col sm:flex-row justify-between items-start gap-2 mb-2">
         <div class="flex items-center gap-2 flex-wrap">
-          <span class="text-xs font-bold text-amber-700 bg-amber-50 px-2.5 py-0.5 rounded-full border border-amber-200">${s.platform}</span>
-          <span class="text-xs text-slate-700 font-semibold">${s.author}</span>
+          <span class="text-xs font-bold text-amber-700 bg-amber-50 px-2.5 py-0.5 rounded-full border border-amber-200">${escapeHtml(String(s.platform || ''))}</span>
+          <span class="text-xs text-slate-700 font-semibold">${escapeHtml(String(s.authorLabel || s.author || ''))}</span>
           <span class="text-[11px] font-medium ${isPast5Days ? 'text-emerald-700 bg-emerald-50 border border-emerald-200' : 'text-slate-600 bg-slate-100'} px-2 py-0.5 rounded-full flex items-center gap-1">
             <i data-lucide="clock" class="w-3 h-3 text-emerald-600"></i> ${freshnessText}
           </span>
@@ -919,8 +1123,8 @@ function renderSocialSignals(signals, emptyMessage) {
         </div>
       </div>
 
-      <h4 class="font-bold text-slate-900 text-sm mb-1">${s.title}</h4>
-      <p class="text-xs text-slate-600 leading-relaxed mb-3">${s.body}</p>
+      <h4 class="font-bold text-slate-900 text-sm mb-1">${escapeHtml(String(s.title || ''))}</h4>
+      <p class="text-xs text-slate-600 leading-relaxed mb-3">${escapeHtml(String(s.body || ''))}</p>
 
       <!-- Extracted Contact Details Bar -->
       <div class="my-3 p-2.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -936,19 +1140,19 @@ function renderSocialSignals(signals, emptyMessage) {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
-        <a href="${s.url}" target="_blank" class="text-xs text-indigo-600 hover:underline flex items-center gap-1 font-semibold">
+        <a href="${escapeHtml(String(s.url || '#'))}" target="_blank" rel="noopener noreferrer" class="text-xs text-indigo-600 hover:underline flex items-center gap-1 font-semibold">
           View Original Discussion <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
         </a>
 
         <div class="flex items-center gap-2 flex-wrap">
-          <button onclick="addSocialSignalToCrm('${s.id}')" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1">
+          <button onclick="addSocialSignalToCrm('${jsArg(s.id)}')" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1">
             <i data-lucide="bookmark" class="w-3.5 h-3.5"></i> Save Lead to CRM
           </button>
-          <button onclick="pitchSocialSignal('${s.id}')" class="text-xs bg-amber-500 hover:bg-amber-600 text-white px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 shadow-xs">
+          <button onclick="pitchSocialSignal('${jsArg(s.id)}')" class="text-xs bg-amber-500 hover:bg-amber-600 text-white px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 shadow-xs">
             <i data-lucide="sparkles" class="w-3.5 h-3.5"></i> Draft AI Response
           </button>
           <!-- Mark Closed Deduplication Action -->
-          <button onclick="markSocialLeadClosed('${s.id}', '${s.author.replace(/'/g, "\\'")}')" class="text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1 transition-all" title="Mark this lead as closed so it will NEVER appear in future searches">
+          <button onclick="markSocialLeadClosed('${jsArg(s.id)}', '${jsArg(s.author)}')" class="text-xs bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1 transition-all" title="Mark this lead as closed so it will NEVER appear in future searches">
             <i data-lucide="check-circle" class="w-3.5 h-3.5 text-rose-600"></i> Mark Closed
           </button>
         </div>
@@ -1545,6 +1749,9 @@ function exportLeadsCsv() {
 // ============================================================================
 function saveSettings() {
   STATE.settings.geminiApiKey = document.getElementById('geminiApiKey').value.trim();
+  STATE.settings.redditClientId = (document.getElementById('cfgRedditClientId')?.value || '').trim();
+  STATE.settings.serperApiKey = (document.getElementById('cfgSerperApiKey')?.value || '').trim();
+  STATE.settings.tavilyApiKey = (document.getElementById('cfgTavilyApiKey')?.value || '').trim();
   STATE.settings.brandName = document.getElementById('cfgBrandName').value.trim() || 'Bodhi School of Yoga';
   STATE.settings.founderName = document.getElementById('cfgFounderName').value.trim() || 'Ashok Kumar Vankineni & Team';
   STATE.settings.whatsapp = document.getElementById('cfgWhatsApp').value.trim() || '+91 9870347348';
@@ -1660,6 +1867,11 @@ function appendChatMessage(role, text) {
   container.appendChild(msgDiv);
   container.scrollTop = container.scrollHeight;
   if (window.lucide) lucide.createIcons();
+}
+
+// Makes a value safe to place inside a single-quoted JS string in an HTML onclick="..." attribute
+function jsArg(value) {
+  return escapeHtml(String(value ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
 }
 
 function escapeHtml(str) {
