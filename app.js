@@ -76,6 +76,7 @@ document.addEventListener('DOMContentLoaded', () => {
   
   // Start with empty result lists: only real search results are ever shown
   renderDirectoryTable(STATE.directoryResults, 'No search run yet. Enter a city and category, then click search to find real listings.');
+  renderScanLog();
   renderSocialSignals(STATE.socialSignals, 'No scan run yet. Pick a community and time range, then run a scan to find real posts.');
 
   // Pre-load default pitch
@@ -711,6 +712,10 @@ function formatTimeAgo(timestampMs) {
 }
 
 async function searchSocialIntent() {
+  if (SCAN.running) {
+    showToast('A scan is already running. Watch its progress in the Scan Log.');
+    return;
+  }
   const customQueryInput = document.getElementById('socialCustomQuery');
   const customQuery = customQueryInput ? customQueryInput.value.trim() : '';
   const dropdownTopic = document.getElementById('socialTopic')?.value || 'yoga teacher training';
@@ -721,6 +726,7 @@ async function searchSocialIntent() {
   const maxAgeVal = document.getElementById('socialMaxAge')?.value || '5';
   const maxAgeDays = maxAgeVal === 'all' ? null : (parseFloat(maxAgeVal) || 5);
   const cutoffMs = maxAgeDays ? (Date.now() - (maxAgeDays * 86400 * 1000)) : 0;
+  const ageLabel = maxAgeDays ? `Past ${maxAgeDays} Days` : 'All Time';
 
   const btn = document.getElementById('btnSearchSocial');
   if (btn) {
@@ -728,19 +734,20 @@ async function searchSocialIntent() {
     btn.classList.add('opacity-50');
   }
 
-  const ageLabel = maxAgeDays ? `Past ${maxAgeDays} Days` : 'All Time';
-  showToast(`Scanning "${topic}" in ${ageLabel}...`);
+  startScanLog();
+  SCAN.running = true;
+  showToast(`Scanning "${topic}" in ${ageLabel}... progress is shown in the Scan Log.`);
 
   try {
     // Which sources to search
     let targetSubs = [];
     let webSources = [];
-    const hasWebKey = !!((STATE.settings.serperApiKey || '').trim() || (STATE.settings.tavilyApiKey || '').trim());
-    let skippedNote = '';
+    const serperKey = (STATE.settings.serperApiKey || '').trim();
+    const tavilyKey = (STATE.settings.tavilyApiKey || '').trim();
+    const redditClientId = (STATE.settings.redditClientId || '').trim();
     if (sub === 'all_sources') {
       targetSubs = SUBREDDIT_GROUPS.all_sources;
-      if (hasWebKey) webSources = Object.keys(WEB_SOURCES);
-      else skippedNote = ' Quora, X and forums were skipped (they need a Serper or Tavily key).';
+      webSources = Object.keys(WEB_SOURCES);
     } else if (SUBREDDIT_GROUPS[sub]) {
       targetSubs = SUBREDDIT_GROUPS[sub];
     } else if (WEB_SOURCES[sub]) {
@@ -749,15 +756,33 @@ async function searchSocialIntent() {
       targetSubs = [sub];
     }
 
+    scanLog('step', 'Setup', `Topic: "${topic}"${customQuery ? ' (custom text)' : ''} | Time range: ${ageLabel}`);
+    if (targetSubs.length) {
+      scanLog('info', 'Setup', `Reddit communities: ${targetSubs.map(s => 'r/' + s).join(', ')}`);
+      scanLog('info', 'Setup', redditClientId
+        ? 'Reddit method: official Reddit API (Client ID found in Settings).'
+        : 'Reddit method: free Arctic Shift archive (no Reddit Client ID in Settings).');
+      scanLog('info', 'Setup', `Topic keywords used to filter Reddit posts: ${buildTopicKeywords(topic).join(', ')}`);
+    }
+    if (webSources.length) {
+      const provider = serperKey ? 'Serper (Google results)' : tavilyKey ? 'Tavily' : 'none (no Serper or Tavily key in Settings)';
+      scanLog(serperKey || tavilyKey ? 'info' : 'warn', 'Setup', `Web sources: ${webSources.map(k => WEB_SOURCES[k].label).join(', ')} | Search provider: ${provider}`);
+    }
+
     const allFetchedPosts = [];
     const problems = [];
 
     const tasks = [];
-    if (targetSubs.length > 0) {
-      if (!(STATE.settings.redditClientId || '').trim()) showToast(`Reading ${targetSubs.length} Reddit communities from the free archive (about ${Math.max(2, targetSubs.length * 3)} seconds)...`);
-      tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
+    if (targetSubs.length > 0) tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
+    if (webSources.length > 0) {
+      if (!serperKey && !tavilyKey) {
+        const msg = `${webSources.map(k => WEB_SOURCES[k].label).join(', ')} skipped: needs a Serper or Tavily key in Settings (or use the manual search links).`;
+        scanLog('warn', 'Web search', msg);
+        problems.push(msg);
+      } else {
+        tasks.push(searchWebDiscussions(topic, webSources, maxAgeDays));
+      }
     }
-    if (webSources.length > 0) tasks.push(searchWebDiscussions(topic, webSources, maxAgeDays));
     const outcomes = await Promise.all(tasks);
     outcomes.forEach(o => {
       allFetchedPosts.push(...o.posts);
@@ -765,9 +790,10 @@ async function searchSocialIntent() {
     });
 
     // Strict filtering: max age (when the source gives a date) and closed leads
+    let droppedOld = 0, droppedClosed = 0, droppedDup = 0;
     let validPosts = allFetchedPosts.filter(p => {
-      if (cutoffMs && p.timestampMs && p.timestampMs < cutoffMs) return false;
-      if (isLeadClosed(p)) return false;
+      if (cutoffMs && p.timestampMs && p.timestampMs < cutoffMs) { droppedOld++; return false; }
+      if (isLeadClosed(p)) { droppedClosed++; return false; }
       return true;
     });
 
@@ -775,7 +801,7 @@ async function searchSocialIntent() {
     const seen = new Set();
     validPosts = validPosts.filter(p => {
       const key = String(p.url || p.id).toLowerCase();
-      if (seen.has(key)) return false;
+      if (seen.has(key)) { droppedDup++; return false; }
       seen.add(key);
       return true;
     });
@@ -785,32 +811,121 @@ async function searchSocialIntent() {
 
     STATE.socialSignals = validPosts;
 
+    scanLog('step', 'Summary', `${plural(allFetchedPosts.length, 'matching post')} collected → ${validPosts.length} shown.`
+      + ` Dropped: ${droppedOld} older than ${ageLabel}, ${droppedClosed} marked Closed, ${droppedDup} duplicates.`);
+    if (problems.length) {
+      problems.forEach(pr => scanLog('error', 'Blocker', pr));
+    } else {
+      scanLog('ok', 'Summary', 'All sources answered without errors.');
+    }
+
     let emptyMessage;
     if (validPosts.length === 0) {
       emptyMessage = problems.length > 0
-        ? problems.join(' ')
-        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range.${skippedNote}`;
+        ? `${problems.join(' ')} Open the Scan Log above for details.`
+        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range. The Scan Log above shows what was checked.`;
     }
     renderSocialSignals(validPosts, emptyMessage);
 
-    const closedArchivedCount = (STATE.closedLeadIds || []).length;
-    if (validPosts.length > 0) {
-      showToast(`🎯 Found ${validPosts.length} real posts within ${ageLabel}${problems.length ? ' (some sources failed)' : ''}.${closedArchivedCount > 0 ? ` ${closedArchivedCount} closed leads filtered.` : ''}${skippedNote}`);
-      if (problems.length) console.warn('Some social sources failed:', problems);
+    const secs = ((Date.now() - SCAN.startedAt) / 1000).toFixed(0);
+    if (problems.length) {
+      setScanStatus(`Finished in ${secs}s with ${plural(problems.length, 'problem')}: ${plural(validPosts.length, 'lead')}`, 'error');
+      showToast(`Scan finished with problems (${plural(validPosts.length, 'lead')}). See the Scan Log for what blocked it.`);
     } else {
-      showToast(problems.length ? 'Scan could not complete. See the message in the results.' : `No new posts within ${ageLabel}.`);
+      setScanStatus(`Finished in ${secs}s: ${plural(validPosts.length, 'lead')}`, 'ok');
+      showToast(validPosts.length ? `🎯 Found ${validPosts.length} real posts within ${ageLabel}.` : `No matching posts within ${ageLabel}. See the Scan Log for what was checked.`);
     }
 
   } catch(e) {
     console.error('Social search error:', e);
-    renderSocialSignals([], 'The scan hit an unexpected error. Please try again.');
-    showToast('Scan failed.');
+    scanLog('error', 'Scan', `Unexpected error: ${e && e.message ? e.message : e}`);
+    setScanStatus('Stopped by an unexpected error', 'error');
+    renderSocialSignals([], 'The scan hit an unexpected error. See the Scan Log above for details.');
+    showToast('Scan failed with an unexpected error. See the Scan Log.');
   } finally {
+    SCAN.running = false;
     if (btn) {
       btn.disabled = false;
       btn.classList.remove('opacity-50');
     }
   }
+}
+
+// ----------------------------------------------------------------------------
+// Scan Log: a step-by-step record of every request, shown in the Social tab
+// ----------------------------------------------------------------------------
+const SCAN = { running: false, log: [], startedAt: 0 };
+
+// "1 post" / "2 posts"
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+function startScanLog() {
+  SCAN.log = [];
+  SCAN.startedAt = Date.now();
+  const panel = document.getElementById('scanLogPanel');
+  if (panel) panel.open = true;
+  setScanStatus('Running...', 'info');
+  renderScanLog();
+}
+
+function scanLog(level, source, message) {
+  SCAN.log.push({ t: Date.now(), level, source, message });
+  const line = `[scan] [${source}] ${message}`;
+  if (level === 'error') console.error(line);
+  else if (level === 'warn') console.warn(line);
+  else console.log(line);
+  renderScanLog();
+}
+
+const SCAN_LOG_STYLE = {
+  step: { icon: '▶', cls: 'text-sky-300' },
+  info: { icon: '·', cls: 'text-slate-300' },
+  ok: { icon: '✔', cls: 'text-emerald-300' },
+  warn: { icon: '!', cls: 'text-amber-300' },
+  error: { icon: '✖', cls: 'text-rose-300' }
+};
+
+function renderScanLog() {
+  const list = document.getElementById('scanLogList');
+  if (!list) return;
+  if (SCAN.log.length === 0) {
+    list.innerHTML = '<div class="text-slate-500">Run a scan to see each request, its result and any blockers here.</div>';
+    return;
+  }
+  list.innerHTML = SCAN.log.map(e => {
+    const st = SCAN_LOG_STYLE[e.level] || SCAN_LOG_STYLE.info;
+    return `<div class="flex gap-2 ${st.cls}">
+      <span class="text-slate-500 shrink-0 w-12 text-right">+${((e.t - SCAN.startedAt) / 1000).toFixed(1)}s</span>
+      <span class="shrink-0 w-4 text-center">${st.icon}</span>
+      <span class="shrink-0 font-semibold w-28 truncate" title="${escapeHtml(e.source)}">${escapeHtml(e.source)}</span>
+      <span class="break-words min-w-0">${escapeHtml(e.message)}</span>
+    </div>`;
+  }).join('');
+  list.scrollTop = list.scrollHeight;
+}
+
+function setScanStatus(text, level) {
+  const el = document.getElementById('scanLogStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'font-normal ' + (level === 'error' ? 'text-rose-300' : level === 'ok' ? 'text-emerald-300' : 'text-slate-400');
+}
+
+function copyScanLog() {
+  const text = SCAN.log.map(e => `+${((e.t - SCAN.startedAt) / 1000).toFixed(1)}s [${e.level.toUpperCase()}] [${e.source}] ${e.message}`).join('\n');
+  if (!text) { showToast('The Scan Log is empty.'); return; }
+  navigator.clipboard.writeText(text)
+    .then(() => showToast('Scan Log copied to clipboard.'))
+    .catch(() => showToast('Could not copy. Select the log text and copy it manually.'));
+}
+
+function clearScanLog() {
+  if (SCAN.running) { showToast('Wait for the scan to finish before clearing the log.'); return; }
+  SCAN.log = [];
+  setScanStatus('No scan run yet', 'info');
+  renderScanLog();
 }
 
 function getOfferingForTopic(topic) {
@@ -903,11 +1018,16 @@ async function searchRedditPosts(topic, subs, maxAgeDays) {
   const clientId = (STATE.settings.redditClientId || '').trim();
   // No key: use the free Arctic Shift Reddit archive (no sign-up needed)
   if (!clientId) return searchRedditArchive(topic, subs, maxAgeDays);
-  let token = null;
-  let authError = '';
-  if (clientId) {
-    try { token = await getRedditToken(clientId); }
-    catch (e) { authError = e.message; }
+
+  let token;
+  try {
+    scanLog('info', 'Reddit API', 'Signing in with the Reddit Client ID...');
+    token = await getRedditToken(clientId);
+    scanLog('ok', 'Reddit API', 'Signed in.');
+  } catch (e) {
+    const problem = `Reddit sign-in failed (${e.message}). Check the Reddit Client ID in Settings, that the Reddit app type is "installed app", and that Reddit has approved API access for it.`;
+    scanLog('error', 'Reddit API', problem);
+    return { posts: [], problem };
   }
 
   const params = new URLSearchParams({
@@ -915,44 +1035,46 @@ async function searchRedditPosts(topic, subs, maxAgeDays) {
   }).toString();
 
   let failures = 0;
+  let lastError = '';
   const lists = await Promise.all(subs.map(async (targetSub) => {
-    const url = token
-      ? `https://oauth.reddit.com/r/${encodeURIComponent(targetSub)}/search?${params}`
-      : `https://www.reddit.com/r/${encodeURIComponent(targetSub)}/search.json?${params}`; // works only if Reddit allows anonymous access
+    const t0 = Date.now();
     try {
-      const res = await fetchWithTimeout(url, token ? { headers: { 'Authorization': 'Bearer ' + token } } : {}, 12000);
-      if (!res.ok) { failures++; return []; }
+      const res = await fetchWithTimeout(`https://oauth.reddit.com/r/${encodeURIComponent(targetSub)}/search?${params}`,
+        { headers: { 'Authorization': 'Bearer ' + token } }, 15000);
+      const secs = ((Date.now() - t0) / 1000).toFixed(1);
+      if (!res.ok) {
+        failures++;
+        lastError = `HTTP ${res.status}`;
+        scanLog('error', `r/${targetSub}`, `Reddit API answered HTTP ${res.status} after ${secs}s${res.status === 429 ? ' (rate limited)' : res.status === 403 ? ' (access denied)' : ''}.`);
+        return [];
+      }
       const data = await res.json();
-      return (data?.data?.children || []).map(c => mapRedditPost(c.data, topic));
+      const posts = (data?.data?.children || []).map(c => mapRedditPost(c.data, topic));
+      scanLog('ok', `r/${targetSub}`, `HTTP 200 in ${secs}s: ${plural(posts.length, 'post')} matched the search.`);
+      return posts;
     } catch (e) {
       failures++;
+      lastError = e.name === 'AbortError' ? 'timed out' : (e.message || 'network error');
+      scanLog('error', `r/${targetSub}`, `Request failed: ${lastError}.`);
       return [];
     }
   }));
 
-  const posts = lists.flat();
-  let problem = '';
-  if (failures === subs.length) {
-    if (authError) {
-      problem = `Reddit sign-in failed (${authError}). Check the Reddit Client ID in Settings, and that the Reddit app type is "installed app".`;
-    } else if (!clientId) {
-      problem = 'Reddit blocks searches without an API key. Add your Reddit Client ID in Settings (see "How to get it" there).';
-    } else {
-      problem = 'Reddit did not answer (it may be rate-limiting or down). Please try again in a minute.';
-    }
-  }
-  return { posts, problem };
+  const problem = failures === subs.length
+    ? `Reddit API did not return results for any community (${lastError}). It may be rate-limiting or down; try again in a minute.`
+    : failures > 0 ? `${failures} of ${subs.length} Reddit communities failed (see log).` : '';
+  return { posts: lists.flat(), problem };
 }
 
 // ----------------------------------------------------------------------------
 // Reddit without any key: Arctic Shift, a free public Reddit archive
 // (https://arctic-shift.photon-reddit.com). It is usually only minutes to hours behind Reddit.
-// Its full-text search often times out, so we fetch recent posts per community and filter
-// them for the topic here. Busy general communities are narrowed to posts titled "yoga".
+// Its text search often times out, so we read the newest posts per community (a cheap request)
+// and filter them for the topic here. Busy general communities are also filtered for "yoga".
 // ----------------------------------------------------------------------------
 const ARCTIC_SHIFT_API = 'https://arctic-shift.photon-reddit.com/api/posts/search';
 
-// Communities small enough to read in full; all others are narrowed with title=yoga
+// Yoga communities: every post may be relevant. Others: keep only posts that mention yoga.
 const YOGA_FOCUSED_SUBS = ['yoga', 'yogateachers', 'flexibility', 'meditation', 'wellness'];
 
 const TOPIC_STOPWORDS = ['yoga', 'and', 'or', 'the', 'for', 'of', 'a', 'an', 'in', 'to', 'with', 'online', 'on', 'my', 'me', 'i', 'change', 'wellness', 'best', 'cost'];
@@ -1002,71 +1124,120 @@ function matchesTopic(title, body, keywords) {
 
 const sleepMs = ms => new Promise(r => setTimeout(r, ms));
 
-// One archive request, retried when the archive says it is busy (it answers 422/429 "slow down")
-async function fetchArcticShift(params) {
+const ARCHIVE_SCAN_BUDGET_MS = 90000;   // stop starting new archive requests after 90s
+const ARCHIVE_MAX_ATTEMPTS = 3;
+
+// One archive request with logging; retries when the archive says it is busy (422/429 "slow down").
+// Returns the rows, or throws with a readable reason.
+async function fetchArcticShift(params, label, deadline) {
   const url = `${ARCTIC_SHIFT_API}?${new URLSearchParams(params).toString()}`;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  let lastReason = '';
+  for (let attempt = 1; attempt <= ARCHIVE_MAX_ATTEMPTS; attempt++) {
+    const t0 = Date.now();
+    let res, data = null;
     try {
-      const res = await fetchWithTimeout(url, {}, 25000);
-      let data = null;
+      res = await fetchWithTimeout(url, {}, 20000);
       try { data = await res.json(); } catch (e) { /* not JSON */ }
-      if (res.ok && data && Array.isArray(data.data)) return data.data;
-      const busy = res.status === 422 || res.status === 429 || /slow down|timeout/i.test(data?.error || '');
-      if (!busy) throw new Error(data?.error || `HTTP ${res.status}`);
-      const resetSecs = parseInt(res.headers.get('x-ratelimit-reset') || '', 10);
-      // Wait until the archive's rate-limit window resets (capped at 15s), or back off 4s, 8s
-      const waitMs = isNaN(resetSecs) ? 4000 * (attempt + 1) : Math.min(15000, (resetSecs + 1) * 1000);
-      await sleepMs(waitMs);
     } catch (e) {
-      if (attempt === 2) throw e;
-      await sleepMs(3000);
+      lastReason = e.name === 'AbortError' ? 'no answer within 20s' : `network error (${e.message || 'blocked'})`;
+      scanLog('warn', label, `Attempt ${attempt}/${ARCHIVE_MAX_ATTEMPTS}: ${lastReason}.`);
     }
+    const secs = ((Date.now() - t0) / 1000).toFixed(1);
+    if (res) {
+      if (res.ok && data && Array.isArray(data.data)) {
+        scanLog('ok', label, `HTTP 200 in ${secs}s: ${plural(data.data.length, 'post')}${attempt > 1 ? ` (succeeded on attempt ${attempt})` : ''}.`);
+        return data.data;
+      }
+      const serverMsg = data?.error ? `"${data.error}"` : '(no message)';
+      lastReason = `HTTP ${res.status} ${serverMsg}`;
+      const busy = res.status === 422 || res.status === 429 || /slow down|timeout/i.test(data?.error || '');
+      if (!busy) {
+        scanLog('error', label, `Attempt ${attempt}: ${lastReason} after ${secs}s. Not retrying.`);
+        throw new Error(lastReason);
+      }
+      scanLog('warn', label, `Attempt ${attempt}/${ARCHIVE_MAX_ATTEMPTS}: archive busy, ${lastReason} after ${secs}s.`);
+    }
+    if (attempt === ARCHIVE_MAX_ATTEMPTS) break;
+    const resetSecs = res ? parseInt(res.headers.get('x-ratelimit-reset') || '', 10) : NaN;
+    const waitMs = isNaN(resetSecs) ? 3000 * attempt : Math.min(6000, (resetSecs + 1) * 1000);
+    if (Date.now() + waitMs > deadline) {
+      scanLog('warn', label, 'Not retrying: the scan time limit would be exceeded.');
+      break;
+    }
+    scanLog('info', label, `Waiting ${(waitMs / 1000).toFixed(0)}s before retrying...`);
+    await sleepMs(waitMs);
   }
-  throw new Error('the archive is busy');
+  throw new Error(lastReason || 'the archive did not answer');
 }
 
 async function searchRedditArchive(topic, subs, maxAgeDays) {
   const keywords = buildTopicKeywords(topic);
   const days = maxAgeDays || 30; // "All Time" is capped to 30 days to keep the scan fast
-  const afterDate = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+  if (!maxAgeDays) scanLog('info', 'Reddit archive', '"All Time" is limited to the past 30 days for the free archive.');
+  const windowStartSec = Math.floor((Date.now() - days * 86400000) / 1000);
+  const afterDate = new Date(windowStartSec * 1000).toISOString().slice(0, 10);
+  const deadline = Date.now() + ARCHIVE_SCAN_BUDGET_MS;
 
   const posts = [];
-  let failures = 0;
-  let lastError = '';
+  const failed = [];
+  const skipped = [];
+  const partial = [];
 
-  // One community at a time: the free archive rate-limits bursts of requests
+  // One community at a time: the free archive rejects bursts of requests
   for (let i = 0; i < subs.length; i++) {
     const sub = subs[i];
+    const label = `r/${sub}`;
+    if (Date.now() > deadline) {
+      skipped.push(label);
+      scanLog('warn', label, 'Skipped: the 90-second scan time limit was reached.');
+      continue;
+    }
     try {
       const yogaFocused = YOGA_FOCUSED_SUBS.includes(sub.toLowerCase());
+      // Plain "newest posts" listings are the cheapest request for the archive; text search often times out
       const params = { subreddit: sub, after: afterDate, limit: '100', sort: 'desc' };
-      if (!yogaFocused) params.title = 'yoga';
+      const maxPages = yogaFocused ? 3 : 2;
 
-      let rows = await fetchArcticShift(params);
-      // Read up to 2 more pages for active yoga communities so the whole time range is covered
-      for (let page = 0; yogaFocused && page < 2 && rows.length && rows.length % 100 === 0; page++) {
-        await sleepMs(1200);
+      let rows = await fetchArcticShift(params, label, deadline);
+      let page = 1;
+      while (rows.length && rows.length % 100 === 0 && page < maxPages && Date.now() < deadline) {
         const oldest = rows[rows.length - 1].created_utc;
-        const more = await fetchArcticShift({ ...params, before: String(oldest) });
+        if (oldest <= windowStartSec) break;
+        await sleepMs(1200);
+        page++;
+        const more = await fetchArcticShift({ ...params, before: String(oldest) }, `${label} p${page}`, deadline);
         if (!more.length) break;
         rows = rows.concat(more);
       }
 
-      rows
-        .filter(d => d && d.title && d.author !== 'AutoModerator')
-        .filter(d => matchesTopic(d.title, d.selftext, keywords))
-        .forEach(d => posts.push(mapRedditPost(d, topic)));
+      // How much of the time range was actually read
+      const oldestRead = rows.length ? rows[rows.length - 1].created_utc : null;
+      if (rows.length && rows.length % 100 === 0 && oldestRead > windowStartSec) {
+        const hours = ((Date.now() / 1000 - oldestRead) / 3600).toFixed(0);
+        partial.push(label);
+        scanLog('warn', label, `Very busy community: read the newest ${rows.length} posts (last ${hours}h only). Older posts in the ${days}-day range were not checked.`);
+      }
+
+      const candidates = rows.filter(d => d && d.title && d.author !== 'AutoModerator');
+      const yogaOnly = yogaFocused ? candidates : candidates.filter(d => containsKeyword(`${d.title} ${d.selftext || ''}`, ['yoga']));
+      const matched = yogaOnly.filter(d => matchesTopic(d.title, d.selftext, keywords));
+      matched.forEach(d => posts.push(mapRedditPost(d, topic)));
+
+      scanLog(matched.length ? 'ok' : 'info', label,
+        `${plural(rows.length, 'post')} read${yogaFocused ? '' : `, ${yogaOnly.length} mention yoga`}, ${matched.length} match${matched.length === 1 ? 'es' : ''} the topic.`);
     } catch (e) {
-      failures++;
-      lastError = e.message;
-      console.warn('Arctic Shift failed for r/' + sub, e);
+      failed.push(label);
+      scanLog('error', label, `Failed: ${e.message}.`);
     }
-    if (i < subs.length - 1) await sleepMs(1200);
+    if (i < subs.length - 1 && Date.now() < deadline) await sleepMs(1200);
   }
 
   let problem = '';
-  if (failures === subs.length) {
-    problem = `The free Reddit archive (Arctic Shift) did not answer (${lastError}). It may be busy; please try again in a minute.`;
+  if (failed.length || skipped.length) {
+    const parts = [];
+    if (failed.length) parts.push(`${failed.join(', ')} could not be read (the free Reddit archive is busy or rejecting requests)`);
+    if (skipped.length) parts.push(`${skipped.join(', ')} were skipped (time limit)`);
+    problem = `Reddit archive: ${parts.join('; ')}. Try again in a few minutes, scan fewer communities, or add a Reddit Client ID in Settings for the official API.`;
   }
   return { posts, problem };
 }
@@ -1157,30 +1328,35 @@ async function runTavilySearch(apiKey, query, domains, maxAgeDays) {
 async function searchWebDiscussions(topic, sourceKeys, maxAgeDays) {
   const serperKey = (STATE.settings.serperApiKey || '').trim();
   const tavilyKey = (STATE.settings.tavilyApiKey || '').trim();
-  const labels = sourceKeys.map(k => WEB_SOURCES[k].label).join(', ');
-  if (!serperKey && !tavilyKey) {
-    return { posts: [], problem: `${labels} can only be searched with a web search API key. Add a free Serper or Tavily key in Settings (or use the manual search links on this page).` };
-  }
+  const providerName = serperKey ? 'Serper' : 'Tavily';
 
   let failures = 0;
   let lastError = '';
   const lists = await Promise.all(sourceKeys.map(async (key) => {
     const src = WEB_SOURCES[key];
+    const query = serperKey ? src.query(topic) : src.query(topic).replace(/\s+-?site:\S+|\s*\(site:[^)]*\)/g, '').trim();
+    scanLog('info', src.label, `${providerName} search: ${query}`);
+    const t0 = Date.now();
     try {
       const results = serperKey
-        ? await runSerperSearch(serperKey, src.query(topic), maxAgeDays)
-        : await runTavilySearch(tavilyKey, src.query(topic).replace(/\s+-?site:\S+|\s*\(site:[^)]*\)/g, '').trim(), src.domains, maxAgeDays);
-      return results.filter(r => r.url).map(r => mapWebResult(r, key, topic));
+        ? await runSerperSearch(serperKey, query, maxAgeDays)
+        : await runTavilySearch(tavilyKey, query, src.domains, maxAgeDays);
+      const mapped = results.filter(r => r.url).map(r => mapWebResult(r, key, topic));
+      scanLog('ok', src.label, `${providerName} answered in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${plural(mapped.length, 'result')}.`);
+      return mapped;
     } catch (e) {
       failures++;
-      lastError = e.message;
+      lastError = e.name === 'AbortError' ? 'timed out' : e.message;
+      const hint = /401|403/.test(lastError) ? ' (key rejected: check it in Settings)' : /402|429/.test(lastError) ? ' (out of credits or rate limited)' : '';
+      scanLog('error', src.label, `${providerName} failed after ${((Date.now() - t0) / 1000).toFixed(1)}s: ${lastError}${hint}.`);
       return [];
     }
   }));
 
+  const labels = sourceKeys.map(k => WEB_SOURCES[k].label).join(', ');
   const problem = failures === sourceKeys.length
-    ? `The web search for ${labels} failed (${lastError}). Check your ${serperKey ? 'Serper' : 'Tavily'} key in Settings and its remaining free credits.`
-    : '';
+    ? `Web search for ${labels} failed (${lastError}). Check your ${providerName} key in Settings and its remaining credits.`
+    : failures > 0 ? `${failures} of ${sourceKeys.length} web sources failed (see log).` : '';
   return { posts: lists.flat(), problem };
 }
 
