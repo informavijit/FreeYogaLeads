@@ -16,6 +16,14 @@ if (FEATURES.ivr) {
   document.querySelectorAll('template[data-feature="ivr"]').forEach(t => {
     t.replaceWith(t.content.cloneNode(true));
   });
+} else {
+  // Safety net: remove any IVR elements that are live in the page anyway
+  // (e.g. an older cached index.html without the <template> wrappers).
+  const IVR_ELEMENT_IDS = ['tab-btn-ivr', 'tab-content-ivr', 'telephonyConfigModal', 'missingGatewayModal', 'missingBulkGatewayModal'];
+  IVR_ELEMENT_IDS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+  });
 }
 
 // Global State
