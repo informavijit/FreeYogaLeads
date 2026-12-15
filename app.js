@@ -691,7 +691,8 @@ function extractContactDetails(text, author, platform) {
 }
 
 const SUBREDDIT_GROUPS = {
-  'all_sources': ['yoga', 'yogateachers', 'flexibility', 'Fitness', 'wellness', 'india'],
+  // r/Fitness, r/wellness and r/india were removed: in testing they gave no yoga leads and caused most "archive busy" retries
+  'all_sources': ['yoga', 'yogateachers', 'flexibility'],
   'all_yoga_communities': ['yoga', 'yogateachers'],
   'all_wellness_fitness': ['flexibility', 'Fitness', 'wellness'],
   'all_india_communities': ['india', 'bangalore', 'mumbai', 'delhi', 'hyderabad']
@@ -770,15 +771,16 @@ async function searchSocialIntent() {
     }
 
     const allFetchedPosts = [];
-    const problems = [];
+    const problems = [];   // real failures (red "Blocker" lines)
+    const notes = [];      // expected skips, e.g. a source that needs a key (grey "Note" lines)
 
     const tasks = [];
     if (targetSubs.length > 0) tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
     if (webSources.length > 0) {
       if (!serperKey && !tavilyKey) {
-        const msg = `${webSources.map(k => WEB_SOURCES[k].label).join(', ')} skipped: needs a Serper or Tavily key in Settings (or use the manual search links).`;
-        scanLog('warn', 'Web search', msg);
-        problems.push(msg);
+        const msg = `${webSources.map(k => WEB_SOURCES[k].label).join(', ')} not searched: ${webSources.length === 1 ? 'it needs' : 'they need'} a Serper or Tavily key in Settings (or use the manual search links).`;
+        scanLog('info', 'Web search', msg);
+        notes.push(msg);
       } else {
         tasks.push(searchWebDiscussions(topic, webSources, maxAgeDays));
       }
@@ -813,17 +815,20 @@ async function searchSocialIntent() {
 
     scanLog('step', 'Summary', `${plural(allFetchedPosts.length, 'matching post')} collected → ${validPosts.length} shown.`
       + ` Dropped: ${droppedOld} older than ${ageLabel}, ${droppedClosed} marked Closed, ${droppedDup} duplicates.`);
+    notes.forEach(n => scanLog('info', 'Note', n));
     if (problems.length) {
       problems.forEach(pr => scanLog('error', 'Blocker', pr));
     } else {
-      scanLog('ok', 'Summary', 'All sources answered without errors.');
+      scanLog('ok', 'Summary', notes.length ? 'All searched sources answered without errors.' : 'All sources answered without errors.');
     }
 
     let emptyMessage;
     if (validPosts.length === 0) {
       emptyMessage = problems.length > 0
         ? `${problems.join(' ')} Open the Scan Log above for details.`
-        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range. The Scan Log above shows what was checked.`;
+        : notes.length > 0 && targetSubs.length === 0
+        ? `${notes.join(' ')}`
+        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range. The Scan Log above shows what was checked.${notes.length ? ' ' + notes.join(' ') : ''}`;
     }
     renderSocialSignals(validPosts, emptyMessage);
 
@@ -832,8 +837,12 @@ async function searchSocialIntent() {
       setScanStatus(`Finished in ${secs}s with ${plural(problems.length, 'problem')}: ${plural(validPosts.length, 'lead')}`, 'error');
       showToast(`Scan finished with problems (${plural(validPosts.length, 'lead')}). See the Scan Log for what blocked it.`);
     } else {
-      setScanStatus(`Finished in ${secs}s: ${plural(validPosts.length, 'lead')}`, 'ok');
-      showToast(validPosts.length ? `🎯 Found ${validPosts.length} real posts within ${ageLabel}.` : `No matching posts within ${ageLabel}. See the Scan Log for what was checked.`);
+      setScanStatus(`Finished in ${secs}s: ${plural(validPosts.length, 'lead')}${notes.length ? ' (some sources not searched: no key)' : ''}`, 'ok');
+      showToast(validPosts.length
+        ? `🎯 Found ${plural(validPosts.length, 'real post')} within ${ageLabel}.`
+        : targetSubs.length === 0 && notes.length
+        ? 'Nothing searched: this source needs a Serper or Tavily key in Settings.'
+        : `No matching posts within ${ageLabel}. See the Scan Log for what was checked.`);
     }
 
   } catch(e) {
