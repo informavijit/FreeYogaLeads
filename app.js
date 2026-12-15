@@ -3,6 +3,21 @@
  * Combines Google Maps B2B Scraping logic with Codex Social Customer Finder logic.
  */
 
+// Feature flags
+// IVR / telephony (Exotel, Twilio, bulk call campaigns) is switched off.
+// Set ivr: true to bring back the IVR Voice Studio tab, telephony modals and "IVR Call" buttons.
+const FEATURES = {
+  ivr: false
+};
+
+// The IVR markup in index.html sits inside inert <template data-feature="ivr"> blocks.
+// When the feature is on, unwrap them into the live page before anything else runs.
+if (FEATURES.ivr) {
+  document.querySelectorAll('template[data-feature="ivr"]').forEach(t => {
+    t.replaceWith(t.content.cloneNode(true));
+  });
+}
+
 // Global State
 const STATE = {
   currentTab: 'dashboard',
@@ -203,6 +218,7 @@ function updateApiKeyStatusDot() {
 // TAB NAVIGATION
 // ============================================================================
 function switchTab(tabId) {
+  if (tabId === 'ivr' && !FEATURES.ivr) tabId = 'dashboard';
   STATE.currentTab = tabId;
 
   // Update navbar button classes
@@ -454,7 +470,7 @@ function renderDirectoryTable(leads) {
       </td>
       <td class="p-3 text-right">
         <div class="flex items-center justify-end gap-1.5">
-          ${isIndianPhone(l.phone) ? `
+          ${FEATURES.ivr && isIndianPhone(l.phone) ? `
             <button onclick="launchIvrCallForLead('${l.phone}', '${l.name.replace(/'/g, "\\'")}')" class="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-md transition-all flex items-center gap-1 border border-rose-200" title="Dial lead directly via Indian IVR">
               <i data-lucide="phone-outgoing" class="w-3.5 h-3.5 text-rose-600"></i> IVR Call
             </button>
@@ -1579,7 +1595,7 @@ function renderCrmTable(filter = 'all') {
   if (document.getElementById('countClosed')) document.getElementById('countClosed').innerText = cClosed;
 
   if (leads.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-slate-400">No leads in this stage. Extract leads from Directory, Social, or launch an IVR call above!</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-slate-400">No leads in this stage. Extract leads from Directory or Social Intent Hunter to get started.</td></tr>`;
     return;
   }
 
@@ -1618,7 +1634,7 @@ function renderCrmTable(filter = 'all') {
       <td class="p-3 font-bold text-slate-800">${l.value}</td>
       <td class="p-3 text-right">
         <div class="flex items-center justify-end gap-1.5">
-          ${isIndianPhone(l.phone || l.contact) ? `
+          ${FEATURES.ivr && isIndianPhone(l.phone || l.contact) ? `
             <button onclick="launchIvrCallForLead('${l.phone || l.contact}', '${l.name.replace(/'/g, "\\'")}')" class="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold rounded-md transition-all flex items-center gap-1 border border-rose-200" title="Dial lead directly via Indian IVR">
               <i data-lucide="phone-outgoing" class="w-3.5 h-3.5 text-rose-600"></i> IVR Call
             </button>
@@ -4041,11 +4057,13 @@ function exportBulkCampaignCsv() {
   showToast('Exported Bulk IVR Campaign responses CSV!');
 }
 
-// Initialize IVR when DOM is ready
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initIvr);
-} else {
-  initIvr();
+// Initialize IVR when DOM is ready (only when the IVR feature is enabled)
+if (FEATURES.ivr) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initIvr);
+  } else {
+    initIvr();
+  }
 }
 
 

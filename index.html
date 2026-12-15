@@ -150,12 +150,14 @@
           <i data-lucide="message-square" class="w-4 h-4"></i>
           AI Outreach Studio
         </button>
+        <template data-feature="ivr">
         <button onclick="switchTab('ivr')" id="tab-btn-ivr"
           class="nav-tab flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 whitespace-nowrap">
           <i data-lucide="phone-call" class="w-4 h-4 text-rose-500"></i>
           IVR Voice Studio
           <span class="text-[10px] bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded font-mono font-bold">India (+91)</span>
         </button>
+  </template>
         <button onclick="switchTab('crm')" id="tab-btn-crm"
           class="nav-tab flex items-center gap-2 px-4 py-2.5 text-sm font-semibold border-b-2 border-transparent text-slate-500 hover:text-slate-800 whitespace-nowrap">
           <i data-lucide="users" class="w-4 h-4"></i>
@@ -812,6 +814,7 @@
       </div>
     </div>
 
+  <template data-feature="ivr"><!-- IVR / telephony disabled: set FEATURES.ivr = true in app.js to restore -->
     <!-- ========================================== -->
     <!-- 4.5. IVR CALL STUDIO (INDIA +91)           -->
     <!-- ========================================== -->
@@ -1380,6 +1383,7 @@
 
     </div>
 
+  </template>
     <!-- ========================================== -->
     <!-- 5. LEAD CRM PIPELINE TAB                   -->
     <!-- ========================================== -->
@@ -1444,7 +1448,7 @@
               <tr>
                 <th class="p-3">Lead / Company</th>
                 <th class="p-3">Temperature</th>
-                <th class="p-3">Source & IVR Outcome</th>
+                <th class="p-3">Source</th>
                 <th class="p-3">Offering Target</th>
                 <th class="p-3">Contact</th>
                 <th class="p-3">Pipeline Status</th>
@@ -1657,6 +1661,7 @@
     </div>
   </div>
 
+  <template data-feature="ivr"><!-- IVR / telephony disabled: set FEATURES.ivr = true in app.js to restore -->
   <!-- Telephony Gateway Settings Modal -->
   <div id="telephonyConfigModal" class="fixed inset-0 bg-slate-950/70 backdrop-blur-xs z-50 flex items-center justify-center p-4 hidden">
     <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full overflow-hidden animate-in fade-in zoom-in-95 duration-200">
@@ -1979,6 +1984,8 @@
     </div>
   </div>
 
+
+  </template>
   <!-- Notification Toast -->
   <div id="toast"
     class="fixed bottom-5 right-5 bg-slate-900 text-white text-xs px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2 transform translate-y-20 opacity-0 transition-all duration-300 z-50">
@@ -1987,7 +1994,7 @@
   </div>
 
   <!-- App Script -->
-  <script src="app.js?v=2.2"></script>
+  <script src="app.js?v=2.3"></script>
   <script>
     lucide.createIcons();
   </script>
