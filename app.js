@@ -735,9 +735,12 @@ async function searchSocialIntent() {
     // Which sources to search
     let targetSubs = [];
     let webSources = [];
+    const hasWebKey = !!((STATE.settings.serperApiKey || '').trim() || (STATE.settings.tavilyApiKey || '').trim());
+    let skippedNote = '';
     if (sub === 'all_sources') {
       targetSubs = SUBREDDIT_GROUPS.all_sources;
-      webSources = Object.keys(WEB_SOURCES);
+      if (hasWebKey) webSources = Object.keys(WEB_SOURCES);
+      else skippedNote = ' Quora, X and forums were skipped (they need a Serper or Tavily key).';
     } else if (SUBREDDIT_GROUPS[sub]) {
       targetSubs = SUBREDDIT_GROUPS[sub];
     } else if (WEB_SOURCES[sub]) {
@@ -750,7 +753,10 @@ async function searchSocialIntent() {
     const problems = [];
 
     const tasks = [];
-    if (targetSubs.length > 0) tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
+    if (targetSubs.length > 0) {
+      if (!(STATE.settings.redditClientId || '').trim()) showToast(`Reading ${targetSubs.length} Reddit communities from the free archive (about ${Math.max(2, targetSubs.length * 3)} seconds)...`);
+      tasks.push(searchRedditPosts(topic, targetSubs, maxAgeDays));
+    }
     if (webSources.length > 0) tasks.push(searchWebDiscussions(topic, webSources, maxAgeDays));
     const outcomes = await Promise.all(tasks);
     outcomes.forEach(o => {
@@ -783,13 +789,13 @@ async function searchSocialIntent() {
     if (validPosts.length === 0) {
       emptyMessage = problems.length > 0
         ? problems.join(' ')
-        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range.`;
+        : `No matching posts were found for "${topic}" within ${ageLabel}. Try a broader topic or a longer time range.${skippedNote}`;
     }
     renderSocialSignals(validPosts, emptyMessage);
 
     const closedArchivedCount = (STATE.closedLeadIds || []).length;
     if (validPosts.length > 0) {
-      showToast(`🎯 Found ${validPosts.length} real posts within ${ageLabel}${problems.length ? ' (some sources failed)' : ''}.${closedArchivedCount > 0 ? ` ${closedArchivedCount} closed leads filtered.` : ''}`);
+      showToast(`🎯 Found ${validPosts.length} real posts within ${ageLabel}${problems.length ? ' (some sources failed)' : ''}.${closedArchivedCount > 0 ? ` ${closedArchivedCount} closed leads filtered.` : ''}${skippedNote}`);
       if (problems.length) console.warn('Some social sources failed:', problems);
     } else {
       showToast(problems.length ? 'Scan could not complete. See the message in the results.' : `No new posts within ${ageLabel}.`);
@@ -895,6 +901,8 @@ function mapRedditPost(d, topic) {
 // Returns { posts, problem } where problem is a user-facing reason when nothing could be fetched.
 async function searchRedditPosts(topic, subs, maxAgeDays) {
   const clientId = (STATE.settings.redditClientId || '').trim();
+  // No key: use the free Arctic Shift Reddit archive (no sign-up needed)
+  if (!clientId) return searchRedditArchive(topic, subs, maxAgeDays);
   let token = null;
   let authError = '';
   if (clientId) {
@@ -932,6 +940,133 @@ async function searchRedditPosts(topic, subs, maxAgeDays) {
     } else {
       problem = 'Reddit did not answer (it may be rate-limiting or down). Please try again in a minute.';
     }
+  }
+  return { posts, problem };
+}
+
+// ----------------------------------------------------------------------------
+// Reddit without any key: Arctic Shift, a free public Reddit archive
+// (https://arctic-shift.photon-reddit.com). It is usually only minutes to hours behind Reddit.
+// Its full-text search often times out, so we fetch recent posts per community and filter
+// them for the topic here. Busy general communities are narrowed to posts titled "yoga".
+// ----------------------------------------------------------------------------
+const ARCTIC_SHIFT_API = 'https://arctic-shift.photon-reddit.com/api/posts/search';
+
+// Communities small enough to read in full; all others are narrowed with title=yoga
+const YOGA_FOCUSED_SUBS = ['yoga', 'yogateachers', 'flexibility', 'meditation', 'wellness'];
+
+const TOPIC_STOPWORDS = ['yoga', 'and', 'or', 'the', 'for', 'of', 'a', 'an', 'in', 'to', 'with', 'online', 'on', 'my', 'me', 'i', 'change', 'wellness', 'best', 'cost'];
+
+// Each topic word is replaced by the specific phrases people use for it. Bare words such as
+// "teacher" or "class" are left out on purpose: they appear in almost every yoga post.
+const TOPIC_SYNONYMS = {
+  training: ['teacher training', 'ytt', 'yttc', 'ryt', '200h', '200hr', '200 hr', '200 hour', '200-hour', '300h', '300hr', '300 hour', '300-hour', '500 hour', 'yoga alliance', 'training'],
+  teacher: ['teacher training', 'ytt', 'yttc', 'ryt', 'become a yoga teacher', 'becoming a yoga teacher', 'teaching yoga', 'teach yoga'],
+  certification: ['certification', 'certificate', 'certified', 'ytt', 'yttc', 'ryt', 'yoga alliance', '200 hour', '200hr', '200-hour'],
+  classes: ['online class', 'online classes', 'zoom', 'private class', 'private lesson', 'private session', 'looking for a class', 'looking for classes', 'class recommendation'],
+  personal: ['private', 'one on one', '1:1', '1-on-1', 'personal instructor', 'personal teacher', 'personal trainer'],
+  instructor: ['looking for an instructor', 'looking for a teacher', 'find a teacher', 'find an instructor', 'private teacher', 'private instructor'],
+  recommend: ['recommend', 'recommendation', 'recommendations', 'suggest', 'suggestions', 'looking for', 'any good', 'where can i', 'advice'],
+  career: ['career', 'quit my job', 'full time', 'full-time', 'become a yoga teacher', 'becoming a yoga teacher', 'teaching yoga', 'teach yoga', 'side income'],
+  retreat: ['retreat', 'ashram', 'rishikesh', 'mysore', 'goa', 'kerala', 'bali'],
+  rishikesh: ['rishikesh', 'ashram'],
+  meditation: ['meditation', 'pranayama', 'breathwork', 'mindfulness'],
+  corporate: ['corporate', 'office', 'employees', 'workplace', 'desk job', 'coworkers'],
+  trainer: ['trainer', 'personal trainer', 'private instructor']
+};
+
+function buildTopicKeywords(topic) {
+  const words = topic.toLowerCase().split(/[^a-z0-9:+-]+/).filter(w => w && !TOPIC_STOPWORDS.includes(w));
+  const keywords = new Set();
+  words.forEach(w => (TOPIC_SYNONYMS[w] || [w]).forEach(k => keywords.add(k)));
+  if (keywords.size === 0) keywords.add('yoga');
+  return [...keywords];
+}
+
+function containsKeyword(text, keywords) {
+  const t = ` ${text.toLowerCase()} `;
+  return keywords.some(k => {
+    // Short tokens like "ytt" must be whole words; longer phrases can match anywhere
+    if (k.length <= 4) return new RegExp(`(^|[^a-z0-9])${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z0-9]|$)`).test(t);
+    return t.includes(k);
+  });
+}
+
+// Title may match any keyword; the body only counts for specific phrases (multi-word or YTT-style codes),
+// because single words in long post bodies match almost everything.
+function matchesTopic(title, body, keywords) {
+  if (containsKeyword(title || '', keywords)) return true;
+  const strong = keywords.filter(k => k.includes(' ') || /\d|ytt|ryt|rishikesh|ashram/.test(k));
+  return strong.length > 0 && containsKeyword(body || '', strong);
+}
+
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+
+// One archive request, retried when the archive says it is busy (it answers 422/429 "slow down")
+async function fetchArcticShift(params) {
+  const url = `${ARCTIC_SHIFT_API}?${new URLSearchParams(params).toString()}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, {}, 25000);
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* not JSON */ }
+      if (res.ok && data && Array.isArray(data.data)) return data.data;
+      const busy = res.status === 422 || res.status === 429 || /slow down|timeout/i.test(data?.error || '');
+      if (!busy) throw new Error(data?.error || `HTTP ${res.status}`);
+      const resetSecs = parseInt(res.headers.get('x-ratelimit-reset') || '', 10);
+      // Wait until the archive's rate-limit window resets (capped at 15s), or back off 4s, 8s
+      const waitMs = isNaN(resetSecs) ? 4000 * (attempt + 1) : Math.min(15000, (resetSecs + 1) * 1000);
+      await sleepMs(waitMs);
+    } catch (e) {
+      if (attempt === 2) throw e;
+      await sleepMs(3000);
+    }
+  }
+  throw new Error('the archive is busy');
+}
+
+async function searchRedditArchive(topic, subs, maxAgeDays) {
+  const keywords = buildTopicKeywords(topic);
+  const days = maxAgeDays || 30; // "All Time" is capped to 30 days to keep the scan fast
+  const afterDate = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+
+  const posts = [];
+  let failures = 0;
+  let lastError = '';
+
+  // One community at a time: the free archive rate-limits bursts of requests
+  for (let i = 0; i < subs.length; i++) {
+    const sub = subs[i];
+    try {
+      const yogaFocused = YOGA_FOCUSED_SUBS.includes(sub.toLowerCase());
+      const params = { subreddit: sub, after: afterDate, limit: '100', sort: 'desc' };
+      if (!yogaFocused) params.title = 'yoga';
+
+      let rows = await fetchArcticShift(params);
+      // Read up to 2 more pages for active yoga communities so the whole time range is covered
+      for (let page = 0; yogaFocused && page < 2 && rows.length && rows.length % 100 === 0; page++) {
+        await sleepMs(1200);
+        const oldest = rows[rows.length - 1].created_utc;
+        const more = await fetchArcticShift({ ...params, before: String(oldest) });
+        if (!more.length) break;
+        rows = rows.concat(more);
+      }
+
+      rows
+        .filter(d => d && d.title && d.author !== 'AutoModerator')
+        .filter(d => matchesTopic(d.title, d.selftext, keywords))
+        .forEach(d => posts.push(mapRedditPost(d, topic)));
+    } catch (e) {
+      failures++;
+      lastError = e.message;
+      console.warn('Arctic Shift failed for r/' + sub, e);
+    }
+    if (i < subs.length - 1) await sleepMs(1200);
+  }
+
+  let problem = '';
+  if (failures === subs.length) {
+    problem = `The free Reddit archive (Arctic Shift) did not answer (${lastError}). It may be busy; please try again in a minute.`;
   }
   return { posts, problem };
 }

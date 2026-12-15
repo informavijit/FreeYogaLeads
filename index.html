@@ -563,7 +563,7 @@
               <select id="socialSubreddit"
                 class="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-500 font-medium">
                 <optgroup label="🌟 Multi-Source Deep Scanners">
-                  <option value="all_sources">🌐 All Sources (Reddit + Quora + X/Twitter + Forums, needs keys)</option>
+                  <option value="all_sources">🌐 All Sources (Reddit free + Quora/X/Forums with a search key)</option>
                   <option value="all_yoga_communities" selected>🧘 All Yoga Communities (r/yoga + r/yogateachers)</option>
                   <option value="all_wellness_fitness">💪 Fitness & Mobility (r/flexibility + r/Fitness + r/wellness)</option>
                   <option value="all_india_communities">🇮🇳 All India City Subreddits (r/india + r/bangalore + r/mumbai + r/delhi)</option>
@@ -584,9 +584,9 @@
                   <option value="hyderabad">r/hyderabad (Hyderabad yoga & wellness community)</option>
                 </optgroup>
                 <optgroup label="External Platforms">
-                  <option value="quora">Quora Q&A Discussions (YTTC recommendations & reviews)</option>
-                  <option value="twitter">Twitter / X Live Requests ("Looking for yoga trainer")</option>
-                  <option value="web_forums">Web Discussions & Yoga Alliance Community</option>
+                  <option value="quora">Quora Q&A Discussions (needs Serper/Tavily key)</option>
+                  <option value="twitter">Twitter / X Requests (needs Serper/Tavily key)</option>
+                  <option value="web_forums">Web Forums & Discussions (needs Serper/Tavily key)</option>
                 </optgroup>
               </select>
             </div>
@@ -1507,14 +1507,15 @@
             <div>
               <h3 class="font-bold text-slate-900 text-sm">Lead Search Keys (for Social Intent Hunter)</h3>
               <p class="text-xs text-slate-600 leading-relaxed">
-                Reddit and the web search services only answer requests that carry your own key. Without these keys the
-                Social Intent Hunter shows no results (it never shows sample data). Keys are saved only in this browser.
+                All optional. Reddit is searched for free through a public Reddit archive with no key. A Reddit Client ID
+                makes Reddit results fully real-time. Quora, X and forums can only be searched automatically with a Serper or
+                Tavily key; without one, use the manual search links. Keys are saved only in this browser.
               </p>
             </div>
           </div>
 
           <div>
-            <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Reddit Client ID <span class="normal-case font-normal text-slate-500">(searches Reddit communities)</span></label>
+            <label class="block text-xs font-bold text-slate-700 uppercase mb-1">Reddit Client ID <span class="normal-case font-normal text-slate-500">(optional, for real-time Reddit)</span></label>
             <input type="text" id="cfgRedditClientId" placeholder="e.g. aB3dE5fG7hI9jK1lM2nO"
               class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white font-mono">
             <details class="mt-1 text-[11px] text-slate-600">
@@ -2041,7 +2042,7 @@
   </div>
 
   <!-- App Script -->
-  <script src="app.js?v=2.6"></script>
+  <script src="app.js?v=2.7"></script>
   <script>
     lucide.createIcons();
   </script>
